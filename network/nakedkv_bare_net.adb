@@ -20,13 +20,16 @@ package body NakedKV_Bare_Net is
    package NCTCP renames NakedCore.Networking.TCP;
    package NCStk renames NakedCore.Networking.Stack;
 
-   --  High-RAM layout (relocatable below Get_TCB_Arena_Base, fits < 512 MiB):
-   --    Net_Ctx   : Base - 208 MiB .. Base -  80 MiB (128 MiB for 1M TCP + 2M hash)
-   --    App_Conns : Base -  80 MiB .. Base           ( 80 MiB for 1M decoupled conns)
-   --    TCB_Arena : Base           .. Base + 128 MiB (128 MiB on >=8 GiB RAM)
+   --  High-RAM layout (relocatable around Get_TCB_Arena_Base, fits < 512 MiB):
+   --    Net_Ctx      : Base - 208 MiB .. Base -  80 MiB (128 MiB: 1M TCP + 2M hash)
+   --    App_Conns    : Base -  80 MiB .. Base           ( 80 MiB: 1M decoupled conns)
+   --    TCB_Arena    : Base           .. Base + 128 MiB (128 MiB on >=8 GiB RAM)
+   --    App_Buf_Pool : Base + 128 MiB .. Base + 176 MiB ( 48 MiB: 2,048 x 24 KiB)
    Net_Ctx_Arena_Phys   : constant Unsigned_64 := Get_TCB_Arena_Base - 16#0D00_0000#;
    App_Conns_Arena_Phys : constant Unsigned_64 := Get_TCB_Arena_Base - 16#0500_0000#;
    Net_Arena_Map_Bytes  : constant Unsigned_64 := 16#0D00_0000#; -- 208 MiB
+   App_Buf_Arena_Phys   : constant Unsigned_64 := Get_TCB_Arena_Base + 16#0800_0000#;
+   App_Buf_Map_Bytes    : constant Unsigned_64 := 16#0300_0000#; -- 48 MiB
 
    Net_Ctx         : NCStk.Network_Context
      with Address => To_Address (Integer_Address (Net_Ctx_Arena_Phys));
@@ -36,7 +39,7 @@ package body NakedKV_Bare_Net is
    Our_Ident_Seed  : Bytes_32_Array := (others => 0);
    Entropy_Counter : Unsigned_64    := 1;
 
-   App_Buf_Pool_Size    : constant := 256;
+   App_Buf_Pool_Size    : constant := 2_048;
    App_Sess_Pool_Size   : constant := 256;
    Max_App_Rx_Stream    : constant := 8_192;
    Max_App_Tx_Pending   : constant := 16_384;
@@ -59,8 +62,13 @@ package body NakedKV_Bare_Net is
       AEAD_Chan : AEAD_Channel_Context := Empty_AEAD_Channel;
    end record;
 
-   App_Buf_Pool  : array (App_Buf_Index)  of App_Buf_Block;
+   type App_Buf_Pool_Array is array (App_Buf_Index) of App_Buf_Block;
+
+   App_Buf_Pool  : App_Buf_Pool_Array
+     with Address => To_Address (Integer_Address (App_Buf_Arena_Phys));
+   pragma Import (Ada, App_Buf_Pool);
    App_Buf_Used  : array (App_Buf_Index)  of Boolean := (others => False);
+   App_Buf_Hint  : App_Buf_Index := 1;
    App_Sess_Pool : array (App_Sess_Index) of App_Sess_Block;
    App_Sess_Used : array (App_Sess_Index) of Boolean := (others => False);
 
@@ -100,7 +108,7 @@ package body NakedKV_Bare_Net is
 
    --  O(active) list of Bound/pending connections so Poll_And_Process_Packet
    --  never scans all 1,048,576 slots on every Ethernet frame!
-   Max_Pending_List    : constant := 256;
+   Max_Pending_List    : constant := 2_048;
    Pending_CIDs        : array (1 .. Max_Pending_List) of NCTCP.Optional_Conn :=
      (others => NCTCP.No_Connection);
    Pending_Count       : Natural := 0;
@@ -188,16 +196,24 @@ package body NakedKV_Bare_Net is
          Ok := True;
          return;
       end if;
-      for S in App_Buf_Index loop
-         if not App_Buf_Used (S) then
-            App_Buf_Used (S)         := True;
-            App_Conns (CID).Buf_Slot := S;
-            App_Conns (CID).Rx_Len   := 0;
-            App_Conns (CID).Tx_Len   := 0;
-            Ok                       := True;
-            return;
-         end if;
-      end loop;
+      --  Fast rotating cursor over App_Buf_Used (avoids rescanning from 1)
+      declare
+         Idx : App_Buf_Index := App_Buf_Hint;
+      begin
+         for Step in 1 .. App_Buf_Pool_Size loop
+            pragma Unreferenced (Step);
+            if not App_Buf_Used (Idx) then
+               App_Buf_Used (Idx)       := True;
+               App_Buf_Hint             := (if Idx = App_Buf_Index'Last then 1 else Idx + 1);
+               App_Conns (CID).Buf_Slot := Idx;
+               App_Conns (CID).Rx_Len   := 0;
+               App_Conns (CID).Tx_Len   := 0;
+               Ok                       := True;
+               return;
+            end if;
+            Idx := (if Idx = App_Buf_Index'Last then 1 else Idx + 1);
+         end loop;
+      end;
       Ok := False;
    end Ensure_App_Buf;
 
@@ -353,6 +369,9 @@ package body NakedKV_Bare_Net is
    begin
       Map_TCB_Arena (Net_Ctx_Arena_Phys, Net_Arena_Map_Bytes, Map_OK);
       pragma Assert (Map_OK);
+      Map_TCB_Arena (App_Buf_Arena_Phys, App_Buf_Map_Bytes, Map_OK);
+      pragma Assert (Map_OK);
+      App_Buf_Hint := 1;
 
       for I in 1 .. 6 loop
          NC_MAC (I) := Local_MAC (I);
@@ -770,12 +789,6 @@ package body NakedKV_Bare_Net is
          begin
             Target_Core := Resolve_Owner_Core (Inst.Routing, Shd);
          end;
-      elsif not Global_RSS.HW_MultiQueue
-        and then Global_RSS.Active_Queues > 1
-        and then Arg_Equals_Upper (Cmd.Args (1), "PING")
-      then
-         --  Fix A (SW-RSS): distribute stateless PING across online cores
-         Target_Core := Core_ID (Sess.Conn_ID mod Global_RSS.Active_Queues);
       end if;
 
       if Target_Core = 0
