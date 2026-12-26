@@ -122,7 +122,7 @@ def main() -> int:
         "-device", "intel-iommu",
         "-cpu", "qemu64,+rdrand",
         "-smp", "4",
-        "-m", "256M",
+        "-m", "512M",
         "-object", "memory-backend-ram,id=m0,size=128M",
         "-object", "memory-backend-ram,id=m1,size=128M",
         "-numa", "node,nodeid=0,cpus=0-1,memdev=m0",
