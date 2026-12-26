@@ -22,6 +22,7 @@ with NakedKV_HW_Ext;          use NakedKV_HW_Ext;
 with NakedKV_NIC;             use NakedKV_NIC;
 with NakedKV_Bare_Net;        use NakedKV_Bare_Net;
 with NakedKV_TCB_Arena;       use NakedKV_TCB_Arena;
+with NakedKV_Dynamic_Runtime; use NakedKV_Dynamic_Runtime;
 with NakedKV_Appliance_State; use NakedKV_Appliance_State;
 
 procedure NakedKV_Main is
@@ -201,8 +202,16 @@ procedure NakedKV_Main is
                      Ser.Put_Line ("+OK Shutting down NakedKV bare-metal appliance");
                      NakedCore.Boot.Shutdown (Success => True);
                   else
-                     Execute_Command
-                       (Global_Inst, Serial_Session, Cmd, Now_Ms, Consumed, Resp);
+                     declare
+                        Dyn_Handled : Boolean := False;
+                     begin
+                        Try_Execute_Dynamic_KV
+                          (Global_Inst, Serial_Session, Cmd, Now_Ms, Resp, Dyn_Handled);
+                        if not Dyn_Handled then
+                           Execute_Command
+                             (Global_Inst, Serial_Session, Cmd, Now_Ms, Consumed, Resp);
+                        end if;
+                     end;
                      Increment_BSP_Ops;
                      Put_Bytes (Resp.Bytes (1 .. Resp.Len));
                   end if;
@@ -383,17 +392,23 @@ procedure NakedKV_Main is
       end loop;
       Draw_HUD_Line (2, Line (1 .. Pos));
 
-      --  Line 3: RAM usage & shared pools
+      --  Line 3: RAM usage & shared pools + live dynamic KV slab
       Pos := 0;
       Append_Str (Line, Pos, "RAM ");
       Append_U64 (Line, Pos, Tot_RAM_MiB);
-      Append_Str (Line, Pos, " MiB | Static 8 MiB | Arena ");
+      Append_Str (Line, Pos, "M | Arena ");
       Append_U64 (Line, Pos, Res_MiB);
-      Append_Str (Line, Pos, " MiB (Active ~");
+      Append_Str (Line, Pos, "M (Act ~");
       Append_U64 (Line, Pos, Act_MiB);
-      Append_Str (Line, Pos, " MiB) | Pools Buf=");
+      Append_Str (Line, Pos, "M) | KV ");
+      Append_U64 (Line, Pos, Unsigned_64 (Dyn_Used_Keys));
+      Append_Str (Line, Pos, " (");
+      Append_U64 (Line, Pos, Dyn_KV_Alloc_Bytes / (1024 * 1024));
+      Append_Str (Line, Pos, "M/");
+      Append_U64 (Line, Pos, Unsigned_64 (Dyn_KV_Chunks));
+      Append_Str (Line, Pos, "c) | Buf=");
       Append_U64 (Line, Pos, Unsigned_64 (ABuf));
-      Append_Str (Line, Pos, " Sess=");
+      Append_Str (Line, Pos, " Ses=");
       Append_U64 (Line, Pos, Unsigned_64 (ASes));
       Draw_HUD_Line (3, Line (1 .. Pos));
 
@@ -630,6 +645,28 @@ begin
          Ser.Put_String ("[NET ] Boot maxconns= override : ");
          Ser.Put_U64 (NC.Word_64 (Max_TCP_Count));
          Ser.New_Line;
+      end if;
+   end;
+
+   declare
+      Dyn_OK : Boolean := False;
+      T_OK   : Boolean := False;
+      Now_Ms : constant Unsigned_64 :=
+        Unsigned_64 (NakedCore.Boot.Clock_Microseconds / 1_000);
+   begin
+      Init_Dynamic_Runtime (Dyn_OK);
+      if Dyn_OK then
+         Register_Dynamic_Tenant (1, 262_144, Max_TCP_Count, 1_000_000, 1_000_000, Now_Ms, T_OK);
+         Register_Dynamic_Tenant (2, 262_144, Max_TCP_Count, 1_000_000, 1_000_000, Now_Ms, T_OK);
+         Ser.Put_String ("[DYN ] Dynamic Tenants & KV   : ready (");
+         Ser.Put_U64 (NC.Word_64 (Dyn_Active_Tenants));
+         Ser.Put_String ("/");
+         Ser.Put_U64 (NC.Word_64 (Dyn_Max_Tenants));
+         Ser.Put_String (" tenants, ");
+         Ser.Put_U64 (NC.Word_64 (Dyn_Max_Keys));
+         Ser.Put_Line (" dynamic KV slots, 0B idle)");
+      else
+         Ser.Put_Line ("[DYN ] Dynamic Tenants & KV   : unavailable (static fallback)");
       end if;
    end;
 

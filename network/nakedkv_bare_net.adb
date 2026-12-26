@@ -11,7 +11,8 @@ with NakedKV_Sharding; use NakedKV_Sharding;
 with NakedKV_RESP;     use NakedKV_RESP;
 with NakedKV_NIC;       use NakedKV_NIC;
 with NakedKV_RSS;       use NakedKV_RSS;
-with NakedKV_TCB_Arena; use NakedKV_TCB_Arena;
+with NakedKV_TCB_Arena;       use NakedKV_TCB_Arena;
+with NakedKV_Dynamic_Runtime; use NakedKV_Dynamic_Runtime;
 
 package body NakedKV_Bare_Net is
 
@@ -241,13 +242,26 @@ package body NakedKV_Bare_Net is
       if NakedCore.CPU.Atomic_Load_64 (Mailboxes (KC).State'Address) = 1 then
          NakedCore.CPU.Full_Memory_Barrier;
          if not Mailboxes (KC).Is_Ping_Only and then Mailboxes (KC).Inst_Ptr /= null then
-            Execute_Command
-              (Inst       => Mailboxes (KC).Inst_Ptr.all,
-               Session    => Mailboxes (KC).Sess,
-               Cmd        => Mailboxes (KC).Cmd,
-               Now_Ticks  => Mailboxes (KC).Ticks,
-               Wire_Bytes => Mailboxes (KC).Wire,
-               Resp       => Mailboxes (KC).Resp);
+            declare
+               Dyn_Handled : Boolean := False;
+            begin
+               Try_Execute_Dynamic_KV
+                 (Inst      => Mailboxes (KC).Inst_Ptr.all,
+                  Sess      => Mailboxes (KC).Sess,
+                  Cmd       => Mailboxes (KC).Cmd,
+                  Now_Ticks => Mailboxes (KC).Ticks,
+                  Resp      => Mailboxes (KC).Resp,
+                  Handled   => Dyn_Handled);
+               if not Dyn_Handled then
+                  Execute_Command
+                    (Inst       => Mailboxes (KC).Inst_Ptr.all,
+                     Session    => Mailboxes (KC).Sess,
+                     Cmd        => Mailboxes (KC).Cmd,
+                     Now_Ticks  => Mailboxes (KC).Ticks,
+                     Wire_Bytes => Mailboxes (KC).Wire,
+                     Resp       => Mailboxes (KC).Resp);
+               end if;
+            end;
          end if;
          Prev := NakedCore.CPU.Atomic_Fetch_Add_64
            (Mailboxes (KC).Ops_Done'Address, 1);
@@ -751,21 +765,31 @@ package body NakedKV_Bare_Net is
             App_S ("/");     App_U (Unsigned_64 (Arena_Capacity));
             App_S (" buf="); App_U (Unsigned_64 (App_Buf_In_Use));
             App_S (" sess="); App_U (Unsigned_64 (App_Sess_In_Use));
-            declare
-               KV_Used    : Unsigned_64 := 0;
-               Ten_Active : Unsigned_64 := 0;
-            begin
-               for T in Tenant_ID loop
-                  if Inst.Tenants.Tenants (T).State = State_Active then
-                     Ten_Active := Ten_Active + 1;
-                  end if;
-                  KV_Used := KV_Used + Unsigned_64 (Inst.Tenants.Tenants (T).Charged_Slots);
-               end loop;
-               App_S (" tenants="); App_U (Ten_Active);
-               App_S ("/");         App_U (Unsigned_64 (Max_Tenants));
-               App_S (" kv=");      App_U (KV_Used);
-               App_S ("/");         App_U (Unsigned_64 (Inst.Tenants.Reserved_Total));
-            end;
+            if Dyn_Runtime_Ready then
+               App_S (" tenants="); App_U (Unsigned_64 (Dyn_Active_Tenants));
+               App_S ("/");         App_U (Unsigned_64 (Dyn_Max_Tenants));
+               App_S (" kv=");      App_U (Unsigned_64 (Dyn_Used_Keys));
+               App_S ("/");         App_U (Unsigned_64 (Dyn_Max_Keys));
+               App_S (" kvc=");     App_U (Unsigned_64 (Dyn_KV_Chunks));
+               App_S (" kvm=");     App_U (Dyn_KV_Alloc_Bytes / (1024 * 1024));
+               App_S ("M");
+            else
+               declare
+                  KV_Used    : Unsigned_64 := 0;
+                  Ten_Active : Unsigned_64 := 0;
+               begin
+                  for T in Tenant_ID loop
+                     if Inst.Tenants.Tenants (T).State = State_Active then
+                        Ten_Active := Ten_Active + 1;
+                     end if;
+                     KV_Used := KV_Used + Unsigned_64 (Inst.Tenants.Tenants (T).Charged_Slots);
+                  end loop;
+                  App_S (" tenants="); App_U (Ten_Active);
+                  App_S ("/");         App_U (Unsigned_64 (Max_Tenants));
+                  App_S (" kv=");      App_U (KV_Used);
+                  App_S ("/");         App_U (Unsigned_64 (Inst.Tenants.Reserved_Total));
+               end;
+            end if;
             App_S (" ops="); App_U (Tot_Ops);
             App_S (" temp=");
             if Temp_OK then
@@ -809,7 +833,14 @@ package body NakedKV_Bare_Net is
       if Target_Core = 0
         or else not NakedCore.CPU.Core_Is_Online (NC.Core_ID (Target_Core))
       then
-         Execute_Command (Inst, Sess, Cmd, Now_Ticks, Wire_Bytes, Resp);
+         declare
+            Dyn_Handled : Boolean := False;
+         begin
+            Try_Execute_Dynamic_KV (Inst, Sess, Cmd, Now_Ticks, Resp, Dyn_Handled);
+            if not Dyn_Handled then
+               Execute_Command (Inst, Sess, Cmd, Now_Ticks, Wire_Bytes, Resp);
+            end if;
+         end;
          Increment_BSP_Ops;
       else
          Mailboxes (Target_Core).Inst_Ptr     := Inst'Unchecked_Access;

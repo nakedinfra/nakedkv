@@ -106,7 +106,7 @@ def main() -> int:
         "-M", "virt",
         "-cpu", "cortex-a57",
         "-smp", "4",
-        "-m", "512M",
+        "-m", "768M",
         "-kernel", elf_path,
         "-netdev",
         (

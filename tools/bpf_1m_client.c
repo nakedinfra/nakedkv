@@ -57,28 +57,30 @@ static const uint8_t DST_MAC[6] = { 0x38, 0x14, 0x28, 0x0a, 0x6d, 0x9e };
 static const uint8_t SRC_MAC[6] = { 0x14, 0x98, 0x77, 0x65, 0x4f, 0x23 };
 static const uint32_t DST_IP_BE = (192u) | (168u << 8) | (50u << 16) | (2u << 24);
 
-#define NUM_KEYS       32
+#define DEFAULT_KEY_SPACE 262144u
 
 static const char AUTH_CMD[] = "*3\r\n$4\r\nAUTH\r\n$1\r\n1\r\n$5\r\nt1_rw\r\n";
-static char SET_CMDS[NUM_KEYS][48];
-static char GET_CMDS[NUM_KEYS][32];
-static char EXP_GETS[NUM_KEYS][32];
-static size_t SET_LENS[NUM_KEYS];
-static size_t GET_LENS[NUM_KEYS];
-static size_t EXP_LENS[NUM_KEYS];
+static uint32_t g_key_space = DEFAULT_KEY_SPACE;
 
-static void init_cmds(void) {
-    for (int i = 0; i < NUM_KEYS; i++) {
-        SET_LENS[i] = (size_t)snprintf(
-            SET_CMDS[i], sizeof(SET_CMDS[i]),
-            "*3\r\n$3\r\nSET\r\n$4\r\nk:%02d\r\n$15\r\nv_%02d_payload_ok\r\n", i, i);
-        GET_LENS[i] = (size_t)snprintf(
-            GET_CMDS[i], sizeof(GET_CMDS[i]),
-            "*2\r\n$3\r\nGET\r\n$4\r\nk:%02d\r\n", i);
-        EXP_LENS[i] = (size_t)snprintf(
-            EXP_GETS[i], sizeof(EXP_GETS[i]),
-            "$15\r\nv_%02d_payload_ok\r\n", i);
-    }
+static size_t format_set_cmd(char *buf, size_t cap, uint32_t kid) {
+    char key[24], val[24];
+    int klen = snprintf(key, sizeof(key), "x%u", kid);
+    int vlen = snprintf(val, sizeof(val), "v%u", kid);
+    return (size_t)snprintf(buf, cap,
+        "*3\r\n$3\r\nSET\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n", klen, key, vlen, val);
+}
+
+static size_t format_get_cmd(char *buf, size_t cap, uint32_t kid) {
+    char key[24];
+    int klen = snprintf(key, sizeof(key), "x%u", kid);
+    return (size_t)snprintf(buf, cap,
+        "*2\r\n$3\r\nGET\r\n$%d\r\n%s\r\n", klen, key);
+}
+
+static size_t format_exp_get(char *buf, size_t cap, uint32_t kid) {
+    char val[24];
+    int vlen = snprintf(val, sizeof(val), "v%u", kid);
+    return (size_t)snprintf(buf, cap, "$%d\r\n%s\r\n", vlen, val);
 }
 
 typedef struct {
@@ -344,8 +346,10 @@ static void drain_bpf(int fd, uint8_t *rbuf, unsigned int rlen, uint32_t max_n) 
                                     c->state = ST_SET_OK;
                                     g_set_ok++;
                                 } else if (c->state == ST_GET_SENT) {
-                                    uint32_t ki = cid % NUM_KEYS;
-                                    if (plen >= EXP_LENS[ki] && memcmp(pl, EXP_GETS[ki], EXP_LENS[ki]) == 0) {
+                                    uint32_t kid = cid % g_key_space;
+                                    char exp[48];
+                                    size_t elen = format_exp_get(exp, sizeof(exp), kid);
+                                    if (plen >= elen && memcmp(pl, exp, elen) == 0) {
                                         c->state = ST_GET_OK;
                                         g_get_ok++;
                                     }
@@ -364,6 +368,10 @@ int main(int argc, char **argv) {
     uint32_t target = (argc > 1) ? (uint32_t)strtoul(argv[1], NULL, 10) : 1000000u;
     const char *ifname = (argc > 2) ? argv[2] : "en0";
     uint32_t rate_ps = (argc > 3) ? (uint32_t)strtoul(argv[3], NULL, 10) : 12000u;
+    if (argc > 4) {
+        uint32_t ks = (uint32_t)strtoul(argv[4], NULL, 10);
+        if (ks >= 1) g_key_space = ks;
+    }
 
     if (target == 0 || target > MAX_CONNS) {
         fprintf(stderr, "target must be 1..%d\n", MAX_CONNS);
@@ -372,7 +380,6 @@ int main(int argc, char **argv) {
     if (rate_ps < 100) rate_ps = 100;
 
     signal(SIGINT, on_sigint);
-    init_cmds();
 
     conns = calloc(target, sizeof(conn_t));
     if (!conns) {
@@ -386,8 +393,8 @@ int main(int argc, char **argv) {
     uint8_t *rbuf = malloc(blen);
     if (!rbuf) { perror("malloc"); return 1; }
 
-    printf("=== Raw-Ethernet BPF Client: target=%u on %s (rate=%u/s, RAM=%.1f MiB) ===\n",
-           target, ifname, rate_ps, (double)target * sizeof(conn_t) / (1024.0 * 1024.0));
+    printf("=== Raw-Ethernet BPF Client: target=%u on %s (rate=%u/s, keys=%u, RAM=%.1f MiB) ===\n",
+           target, ifname, rate_ps, g_key_space, (double)target * sizeof(conn_t) / (1024.0 * 1024.0));
     fflush(stdout);
 
     uint64_t interval_us = 1000000ULL / rate_ps;
@@ -439,10 +446,12 @@ int main(int argc, char **argv) {
         if (conns[i].state != ST_AUTH_OK) continue;
         while (now_us() < next_tx && !g_stop) drain_bpf(fd, rbuf, blen, target);
         conns[i].state = ST_SET_SENT;
-        uint32_t ki = i % NUM_KEYS;
+        uint32_t kid = i % g_key_space;
+        char cmd[80];
+        size_t clen = format_set_cmd(cmd, sizeof(cmd), kid);
         send_tcp_pkt(fd, i, TCP_PSH | TCP_ACK, conns[i].snd_nxt, conns[i].rcv_nxt,
-                     SET_CMDS[ki], SET_LENS[ki]);
-        conns[i].snd_nxt += (uint32_t)SET_LENS[ki];
+                     cmd, clen);
+        conns[i].snd_nxt += (uint32_t)clen;
         set_sent++;
         next_tx += interval_us;
         if ((i & 16383u) == 0 && now_us() - last_rep >= 2000000ULL) {
@@ -469,10 +478,12 @@ int main(int argc, char **argv) {
         if (conns[i].state != ST_SET_OK) continue;
         while (now_us() < next_tx && !g_stop) drain_bpf(fd, rbuf, blen, target);
         conns[i].state = ST_GET_SENT;
-        uint32_t ki = i % NUM_KEYS;
+        uint32_t kid = i % g_key_space;
+        char cmd[64];
+        size_t clen = format_get_cmd(cmd, sizeof(cmd), kid);
         send_tcp_pkt(fd, i, TCP_PSH | TCP_ACK, conns[i].snd_nxt, conns[i].rcv_nxt,
-                     GET_CMDS[ki], GET_LENS[ki]);
-        conns[i].snd_nxt += (uint32_t)GET_LENS[ki];
+                     cmd, clen);
+        conns[i].snd_nxt += (uint32_t)clen;
         get_sent++;
         next_tx += interval_us;
         if ((i & 16383u) == 0 && now_us() - last_rep >= 2000000ULL) {

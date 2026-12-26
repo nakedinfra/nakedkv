@@ -98,7 +98,7 @@ def main() -> int:
         "-machine", "pc",
         "-cpu", "qemu64,+rdrand",
         "-smp", "4",
-        "-m", "512M",
+        "-m", "768M",
         *ovmf_qemu_args(),
         "-cdrom", iso_path,
         "-boot", "d",
