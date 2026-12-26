@@ -180,10 +180,10 @@ package body NakedKV_Dynamic_Runtime is
                Get (Dyn_KV, T, K, V, Found);
                if Found then
                   Encode_Bulk_Value (V, Resp);
-               else
-                  Encode_Null (Sess.Proto, Resp);
+                  Handled := True;
                end if;
-               Handled := True;
+               --  If not found in dynamic slab, fall through to static engine
+               --  so keys written by MSET/INCR/SET-EX remain visible to GET.
             end;
          elsif Is_Del then
             declare
@@ -195,10 +195,9 @@ package body NakedKV_Dynamic_Runtime is
                      Release_KV_Slot (Dyn_Tenants, H);
                   end if;
                   Encode_Integer (1, Resp);
-               else
-                  Encode_Integer (0, Resp);
+                  Handled := True;
                end if;
-               Handled := True;
+               --  If not in dynamic slab, fall through to static engine DEL.
             end;
          end if;
       end;
