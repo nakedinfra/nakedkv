@@ -57,10 +57,29 @@ static const uint8_t DST_MAC[6] = { 0x38, 0x14, 0x28, 0x0a, 0x6d, 0x9e };
 static const uint8_t SRC_MAC[6] = { 0x14, 0x98, 0x77, 0x65, 0x4f, 0x23 };
 static const uint32_t DST_IP_BE = (192u) | (168u << 8) | (50u << 16) | (2u << 24);
 
+#define NUM_KEYS       32
+
 static const char AUTH_CMD[] = "*3\r\n$4\r\nAUTH\r\n$1\r\n1\r\n$5\r\nt1_rw\r\n";
-static const char SET_CMD[]  = "*3\r\n$3\r\nSET\r\n$3\r\nk:1\r\n$6\r\nv_1m!!\r\n";
-static const char GET_CMD[]  = "*2\r\n$3\r\nGET\r\n$3\r\nk:1\r\n";
-static const char EXP_GET[]  = "$6\r\nv_1m!!\r\n";
+static char SET_CMDS[NUM_KEYS][48];
+static char GET_CMDS[NUM_KEYS][32];
+static char EXP_GETS[NUM_KEYS][32];
+static size_t SET_LENS[NUM_KEYS];
+static size_t GET_LENS[NUM_KEYS];
+static size_t EXP_LENS[NUM_KEYS];
+
+static void init_cmds(void) {
+    for (int i = 0; i < NUM_KEYS; i++) {
+        SET_LENS[i] = (size_t)snprintf(
+            SET_CMDS[i], sizeof(SET_CMDS[i]),
+            "*3\r\n$3\r\nSET\r\n$4\r\nk:%02d\r\n$15\r\nv_%02d_payload_ok\r\n", i, i);
+        GET_LENS[i] = (size_t)snprintf(
+            GET_CMDS[i], sizeof(GET_CMDS[i]),
+            "*2\r\n$3\r\nGET\r\n$4\r\nk:%02d\r\n", i);
+        EXP_LENS[i] = (size_t)snprintf(
+            EXP_GETS[i], sizeof(EXP_GETS[i]),
+            "$15\r\nv_%02d_payload_ok\r\n", i);
+    }
+}
 
 typedef struct {
     uint32_t snd_nxt;
@@ -324,10 +343,12 @@ static void drain_bpf(int fd, uint8_t *rbuf, unsigned int rlen, uint32_t max_n) 
                                 } else if (c->state == ST_SET_SENT && plen >= 5 && memcmp(pl, "+OK\r\n", 5) == 0) {
                                     c->state = ST_SET_OK;
                                     g_set_ok++;
-                                } else if (c->state == ST_GET_SENT && plen >= sizeof(EXP_GET) - 1 &&
-                                           memcmp(pl, EXP_GET, sizeof(EXP_GET) - 1) == 0) {
-                                    c->state = ST_GET_OK;
-                                    g_get_ok++;
+                                } else if (c->state == ST_GET_SENT) {
+                                    uint32_t ki = cid % NUM_KEYS;
+                                    if (plen >= EXP_LENS[ki] && memcmp(pl, EXP_GETS[ki], EXP_LENS[ki]) == 0) {
+                                        c->state = ST_GET_OK;
+                                        g_get_ok++;
+                                    }
                                 }
                             }
                         }
@@ -351,6 +372,7 @@ int main(int argc, char **argv) {
     if (rate_ps < 100) rate_ps = 100;
 
     signal(SIGINT, on_sigint);
+    init_cmds();
 
     conns = calloc(target, sizeof(conn_t));
     if (!conns) {
@@ -417,9 +439,10 @@ int main(int argc, char **argv) {
         if (conns[i].state != ST_AUTH_OK) continue;
         while (now_us() < next_tx && !g_stop) drain_bpf(fd, rbuf, blen, target);
         conns[i].state = ST_SET_SENT;
+        uint32_t ki = i % NUM_KEYS;
         send_tcp_pkt(fd, i, TCP_PSH | TCP_ACK, conns[i].snd_nxt, conns[i].rcv_nxt,
-                     SET_CMD, sizeof(SET_CMD) - 1);
-        conns[i].snd_nxt += (uint32_t)(sizeof(SET_CMD) - 1);
+                     SET_CMDS[ki], SET_LENS[ki]);
+        conns[i].snd_nxt += (uint32_t)SET_LENS[ki];
         set_sent++;
         next_tx += interval_us;
         if ((i & 16383u) == 0 && now_us() - last_rep >= 2000000ULL) {
@@ -446,9 +469,10 @@ int main(int argc, char **argv) {
         if (conns[i].state != ST_SET_OK) continue;
         while (now_us() < next_tx && !g_stop) drain_bpf(fd, rbuf, blen, target);
         conns[i].state = ST_GET_SENT;
+        uint32_t ki = i % NUM_KEYS;
         send_tcp_pkt(fd, i, TCP_PSH | TCP_ACK, conns[i].snd_nxt, conns[i].rcv_nxt,
-                     GET_CMD, sizeof(GET_CMD) - 1);
-        conns[i].snd_nxt += (uint32_t)(sizeof(GET_CMD) - 1);
+                     GET_CMDS[ki], GET_LENS[ki]);
+        conns[i].snd_nxt += (uint32_t)GET_LENS[ki];
         get_sent++;
         next_tx += interval_us;
         if ((i & 16383u) == 0 && now_us() - last_rep >= 2000000ULL) {

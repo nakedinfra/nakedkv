@@ -36,7 +36,7 @@ package body NakedKV_Bare_Net is
    Our_Ident_Seed  : Bytes_32_Array := (others => 0);
    Entropy_Counter : Unsigned_64    := 1;
 
-   App_Buf_Pool_Size    : constant := 128;
+   App_Buf_Pool_Size    : constant := 256;
    App_Sess_Pool_Size   : constant := 256;
    Max_App_Rx_Stream    : constant := 8_192;
    Max_App_Tx_Pending   : constant := 16_384;

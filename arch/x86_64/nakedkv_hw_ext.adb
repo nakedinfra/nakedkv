@@ -63,6 +63,19 @@ package body NakedKV_HW_Ext is
       return Shift_Left (Unsigned_64 (Hi), 32) or Unsigned_64 (Lo);
    end RDMSR;
 
+   procedure WRMSR (MSR : Unsigned_32; Val : Unsigned_64) is
+      Lo : constant Unsigned_32 := Unsigned_32 (Val and 16#FFFF_FFFF#);
+      Hi : constant Unsigned_32 := Unsigned_32 (Shift_Right (Val, 32) and 16#FFFF_FFFF#);
+   begin
+      System.Machine_Code.Asm
+        ("wrmsr",
+         Inputs   =>
+           (Unsigned_32'Asm_Input ("c", MSR),
+            Unsigned_32'Asm_Input ("a", Lo),
+            Unsigned_32'Asm_Input ("d", Hi)),
+         Volatile => True);
+   end WRMSR;
+
    NC_Boot_Magic : Unsigned_64
      with Import, Convention => C, External_Name => "nc_boot_magic";
    NC_Boot_Info_Addr : Unsigned_64
@@ -630,6 +643,11 @@ package body NakedKV_HW_Ext is
                   begin
                      Telem_TjMax := (if Tgt in 50 .. 125 then Tgt else 100);
                   end;
+               end if;
+               --  If IA32_ENERGY_PERF_BIAS (0x1B0) is supported (CPUID.6:ECX[3]),
+               --  hint power-efficiency bias (12/15) to avoid 98C idle turbo spin.
+               if (C and 16#0000_0008#) /= 0 then
+                  WRMSR (16#1B0#, 12);
                end if;
                declare
                   Units : constant Unsigned_64 := RDMSR (16#606#);

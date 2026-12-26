@@ -673,7 +673,22 @@ begin
             BSP_Busy_Cnt := BSP_Busy_Cnt + 1;
          else
             BSP_Idle_Cnt := BSP_Idle_Cnt + 1;
-            NakedCore.CPU.Pause;
+            if Idle_Streak < 10_000 then
+               Idle_Streak := Idle_Streak + 1;
+            end if;
+            if Idle_Streak < 256 then
+               NakedCore.CPU.Pause;
+            elsif Idle_Streak < 4_096 then
+               for P in 1 .. 16 loop
+                  pragma Unreferenced (P);
+                  NakedCore.CPU.Pause;
+               end loop;
+            else
+               for P in 1 .. 64 loop
+                  pragma Unreferenced (P);
+                  NakedCore.CPU.Pause;
+               end loop;
+            end if;
          end if;
 
          if Now_Ms >= Last_HUD_Ms + 1_000 then
