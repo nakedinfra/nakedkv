@@ -751,6 +751,15 @@ package body NakedKV_Bare_Net is
             App_S ("/");     App_U (Unsigned_64 (Arena_Capacity));
             App_S (" buf="); App_U (Unsigned_64 (App_Buf_In_Use));
             App_S (" sess="); App_U (Unsigned_64 (App_Sess_In_Use));
+            declare
+               KV_Used : Unsigned_64 := 0;
+            begin
+               for T in Tenant_ID loop
+                  KV_Used := KV_Used + Unsigned_64 (Inst.Tenants.Tenants (T).Charged_Slots);
+               end loop;
+               App_S (" kv="); App_U (KV_Used);
+               App_S ("/");    App_U (Unsigned_64 (Inst.Tenants.Reserved_Total));
+            end;
             App_S (" ops="); App_U (Tot_Ops);
             App_S (" temp=");
             if Temp_OK then
