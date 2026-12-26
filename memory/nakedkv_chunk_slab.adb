@@ -21,24 +21,28 @@ package body NakedKV_Chunk_Slab is
          Fit_Chunks := Unsigned_64 (Max_Chunks);
       end if;
 
-      A := (Initialized   => True,
-            Slot_Bytes    => Slot_Bytes,
-            Max_Chunks_OK => Chunk_Count_Type (Fit_Chunks),
-            Alloc_Chunks  => 0,
-            Active_Slots  => 0,
-            Peak_Chunks   => 0,
-            Peak_Slots    => 0,
-            Total_Allocs  => 0,
-            Total_Frees   => 0,
-            Reclaimed     => 0,
-            Dir           => (others => (Allocated    => False,
-                                         Active_Count => 0,
-                                         Free_Head    => No_Free_Slot,
-                                         Chunk_Gen    => 1)),
-            Meta          => (others => (others => (In_Use     => False,
-                                                    Owner      => No_Tenant,
-                                                    Generation => 1,
-                                                    Next_Free  => No_Free_Slot))));
+      A.Initialized   := True;
+      A.Slot_Bytes    := Slot_Bytes;
+      A.Max_Chunks_OK := Chunk_Count_Type (Fit_Chunks);
+      A.Alloc_Chunks  := 0;
+      A.Active_Slots  := 0;
+      A.Peak_Chunks   := 0;
+      A.Peak_Slots    := 0;
+      A.Total_Allocs  := 0;
+      A.Total_Frees   := 0;
+      A.Reclaimed     := 0;
+      for C in Chunk_Index loop
+         A.Dir (C).Allocated    := False;
+         A.Dir (C).Active_Count := 0;
+         A.Dir (C).Free_Head    := No_Free_Slot;
+         A.Dir (C).Chunk_Gen    := 1;
+         for L in Local_Index loop
+            A.Meta (C) (L).In_Use     := False;
+            A.Meta (C) (L).Owner      := No_Tenant;
+            A.Meta (C) (L).Generation := 1;
+            A.Meta (C) (L).Next_Free  := No_Free_Slot;
+         end loop;
+      end loop;
    end Init_Slab;
 
    procedure Init_One_Chunk
