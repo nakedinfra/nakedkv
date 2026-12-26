@@ -99,6 +99,15 @@ package body NakedKV_HW_Ext is
 
    procedure Dump_Physical_NIC_Status is null;
 
+   procedure Detect_NIC_HW_MultiQueue
+     (HW_MQ       : out Boolean;
+      Queue_Count : out Positive)
+   is
+   begin
+      HW_MQ       := False;
+      Queue_Count := 1;
+   end Detect_NIC_HW_MultiQueue;
+
    function Get_TCB_Arena_Base return Unsigned_64 is
    begin
       --  QEMU virt DRAM base is 0x4000_0000; place arena at +288 MiB

@@ -593,6 +593,40 @@ package body NakedKV_HW_Ext is
       E1000_Dump_Status_If_Changed;
    end Dump_Physical_NIC_Status;
 
+   procedure Detect_NIC_HW_MultiQueue
+     (HW_MQ       : out Boolean;
+      Queue_Count : out Positive)
+   is
+      Devs  : PCI.PCI_Device_List;
+      Count : PCI.PCI_Device_Count := 0;
+   begin
+      HW_MQ       := False;
+      Queue_Count := 1;
+      PCI.Enumerate_Bus (Devs, Count);
+      for I in 1 .. Count loop
+         if Devs (I).Present and then Devs (I).Class_Code = 16#02# then
+            declare
+               VID : constant Unsigned_16 := Devs (I).Vendor_ID;
+               DID : constant Unsigned_16 := Devs (I).Device_ID;
+            begin
+               --  Multi-queue HW-RSS capable server NICs:
+               --    Intel 82599 (10FB), X540 (1528), X550 (1563), X710 (1572),
+               --    E810 (1593/159B), AWS ENA (1D0F:EC20).
+               if (VID = 16#8086#
+                   and then (DID = 16#10FB# or else DID = 16#1528#
+                             or else DID = 16#1563# or else DID = 16#1572#
+                             or else DID = 16#1593# or else DID = 16#159B#))
+                 or else (VID = 16#1D0F# and then DID = 16#EC20#)
+               then
+                  HW_MQ       := True;
+                  Queue_Count := 8;
+                  return;
+               end if;
+            end;
+         end if;
+      end loop;
+   end Detect_NIC_HW_MultiQueue;
+
    function Get_TCB_Arena_Base return Unsigned_64 is
    begin
       --  Start at 288 MiB physical RAM (leaves 80..288 MiB for 1M Net_Ctx + App_Conns)

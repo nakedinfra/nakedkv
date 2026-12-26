@@ -581,15 +581,25 @@ begin
       Num_Cores  => Active_Cores,
       Local_Node => My_Node);
 
-   --  Initialize Toeplitz RSS flow steering (multi-queue ready for X550/E810/ENA/VirtIO-MQ;
-   --  single-queue NICs like I219-LM/e1000 automatically steer in SW across online cores)
-   Init_RSS_Steering
-     (Detected_Queues => Positive (Active_Cores),
-      Online_Cores    => Positive (Active_Cores),
-      HW_MultiQueue   => False);
-   Ser.Put_String ("[RSS ] Toeplitz Flow Steering : queues=");
-   Ser.Put_U64 (NC.Word_64 (RSS_Active_Queues));
-   Ser.Put_Line (" key=40B mode=SW-Steer (HW-RSS/MQ ready)");
+   --  Auto-select HW-RSS (Fix B) on multi-queue server NICs (X540/X550/X710/E810/ENA),
+   --  or SW-RSS per-core mailboxes (Fix A) on single-queue NICs (I219-LM/e1000).
+   declare
+      NIC_HW_MQ  : Boolean  := False;
+      NIC_Queues : Positive := 1;
+   begin
+      Detect_NIC_HW_MultiQueue (NIC_HW_MQ, NIC_Queues);
+      Init_RSS_Steering
+        (Detected_Queues => (if NIC_HW_MQ then NIC_Queues else Positive (Active_Cores)),
+         Online_Cores    => Positive (Active_Cores),
+         HW_MultiQueue   => NIC_HW_MQ);
+      Ser.Put_String ("[RSS ] Toeplitz Flow Steering : queues=");
+      Ser.Put_U64 (NC.Word_64 (RSS_Active_Queues));
+      if NIC_HW_MQ then
+         Ser.Put_Line (" key=40B mode=HW-RSS (1:1 core queues)");
+      else
+         Ser.Put_Line (" key=40B mode=SW-RSS (per-core SPSC mailboxes)");
+      end if;
+   end;
 
    Install_Provider_Credential (Global_Inst.Auth, To_B22 ("baremetal-provider-key"));
    Install_Provider_Ed25519_Public_Key (Global_Inst.Auth, Prov_PK);

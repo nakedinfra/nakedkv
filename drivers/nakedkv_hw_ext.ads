@@ -52,6 +52,10 @@ package NakedKV_HW_Ext is
 
    procedure Dump_Physical_NIC_Status;
 
+   procedure Detect_NIC_HW_MultiQueue
+     (HW_MQ       : out Boolean;
+      Queue_Count : out Positive);
+
    function Get_TCB_Arena_Base return Unsigned_64;
 
    procedure Map_TCB_Arena

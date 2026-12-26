@@ -205,20 +205,18 @@ package body NakedKV_Bare_Net is
    --  Portable Multicore AP Shard Execution Mailbox (via NakedCore.CPU)    --
    ---------------------------------------------------------------------------
    type AP_Mailbox_Record is record
-      State        : aliased NC.Word_64 := 0; --  0=Idle, 1=Pending, 2=Done
-      Is_Ping_Only : Boolean            := False;
-      Ops_Done     : aliased NC.Word_64 := 0;
-      Pad          : Byte_Array (1 .. 39) := (others => 0);
+      State        : aliased NC.Word_64    := 0; --  0=Idle, 1=Pending, 2=Done
+      Is_Ping_Only : Boolean               := False;
+      Ops_Done     : aliased NC.Word_64    := 0;
+      Inst_Ptr     : access NakedKV_Instance := null;
+      Sess         : Session_Context       := Unauthenticated_Session;
+      Cmd          : Parsed_Command;
+      Ticks        : Tick_Type             := 0;
+      Wire         : Natural               := 0;
+      Resp         : Encoded_Response;
    end record with Alignment => 64;
 
    Mailboxes : array (Core_ID) of AP_Mailbox_Record;
-
-   Pending_Inst_Ptr : access NakedKV_Instance := null;
-   Pending_Sess     : Session_Context         := Unauthenticated_Session;
-   Pending_Cmd      : Parsed_Command;
-   Pending_Ticks    : Tick_Type               := 0;
-   Pending_Wire     : Natural                 := 0;
-   Pending_Resp     : Encoded_Response;
 
    procedure AP_Worker_Step (C : NC.Core_ID) is
       KC   : constant Core_ID := Core_ID (C);
@@ -226,14 +224,14 @@ package body NakedKV_Bare_Net is
    begin
       if NakedCore.CPU.Atomic_Load_64 (Mailboxes (KC).State'Address) = 1 then
          NakedCore.CPU.Full_Memory_Barrier;
-         if not Mailboxes (KC).Is_Ping_Only and then Pending_Inst_Ptr /= null then
+         if not Mailboxes (KC).Is_Ping_Only and then Mailboxes (KC).Inst_Ptr /= null then
             Execute_Command
-              (Inst       => Pending_Inst_Ptr.all,
-               Session    => Pending_Sess,
-               Cmd        => Pending_Cmd,
-               Now_Ticks  => Pending_Ticks,
-               Wire_Bytes => Pending_Wire,
-               Resp       => Pending_Resp);
+              (Inst       => Mailboxes (KC).Inst_Ptr.all,
+               Session    => Mailboxes (KC).Sess,
+               Cmd        => Mailboxes (KC).Cmd,
+               Now_Ticks  => Mailboxes (KC).Ticks,
+               Wire_Bytes => Mailboxes (KC).Wire,
+               Resp       => Mailboxes (KC).Resp);
          end if;
          Prev := NakedCore.CPU.Atomic_Fetch_Add_64
            (Mailboxes (KC).Ops_Done'Address, 1);
@@ -772,6 +770,12 @@ package body NakedKV_Bare_Net is
          begin
             Target_Core := Resolve_Owner_Core (Inst.Routing, Shd);
          end;
+      elsif not Global_RSS.HW_MultiQueue
+        and then Global_RSS.Active_Queues > 1
+        and then Arg_Equals_Upper (Cmd.Args (1), "PING")
+      then
+         --  Fix A (SW-RSS): distribute stateless PING across online cores
+         Target_Core := Core_ID (Sess.Conn_ID mod Global_RSS.Active_Queues);
       end if;
 
       if Target_Core = 0
@@ -780,14 +784,14 @@ package body NakedKV_Bare_Net is
          Execute_Command (Inst, Sess, Cmd, Now_Ticks, Wire_Bytes, Resp);
          Increment_BSP_Ops;
       else
-         Pending_Inst_Ptr := Inst'Unchecked_Access;
-         Pending_Sess     := Sess;
-         Pending_Cmd      := Cmd;
-         Pending_Ticks    := Now_Ticks;
-         Pending_Wire     := Wire_Bytes;
+         Mailboxes (Target_Core).Inst_Ptr     := Inst'Unchecked_Access;
+         Mailboxes (Target_Core).Sess         := Sess;
+         Mailboxes (Target_Core).Cmd          := Cmd;
+         Mailboxes (Target_Core).Ticks        := Now_Ticks;
+         Mailboxes (Target_Core).Wire         := Wire_Bytes;
          Mailboxes (Target_Core).Is_Ping_Only := False;
          NakedCore.CPU.Full_Memory_Barrier;
-         Mailboxes (Target_Core).State := 1;
+         Mailboxes (Target_Core).State        := 1;
          NakedCore.CPU.Full_Memory_Barrier;
          NakedCore.CPU.Send_IPI (NC.Core_ID (Target_Core));
 
@@ -799,10 +803,10 @@ package body NakedKV_Bare_Net is
          end loop;
 
          NakedCore.CPU.Full_Memory_Barrier;
-         Mailboxes (Target_Core).State := 0;
-         Sess := Pending_Sess;
-         Resp := Pending_Resp;
-         Pending_Inst_Ptr := null;
+         Mailboxes (Target_Core).State    := 0;
+         Sess                             := Mailboxes (Target_Core).Sess;
+         Resp                             := Mailboxes (Target_Core).Resp;
+         Mailboxes (Target_Core).Inst_Ptr := null;
       end if;
    end Execute_Routed_On_Owner_Core;
 
