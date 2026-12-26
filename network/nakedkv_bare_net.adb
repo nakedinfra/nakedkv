@@ -683,6 +683,74 @@ package body NakedKV_Bare_Net is
             Encode_Integer (Integer_64 (Active_AP_Ops and 16#7FFF_FFFF#), Resp);
             return;
          end;
+      elsif Arg_Equals_Upper (Cmd.Args (1), "TELEMETRY") then
+         declare
+            Buf     : String (1 .. 160);
+            Pos     : Natural := 0;
+            Tot_Ops : Unsigned_64 := 0;
+            Temp_OK : Boolean := False;
+            Temp_C  : Natural := 0;
+            Pwr_OK  : Boolean := False;
+            Pwr_MW  : Unsigned_64 := 0;
+
+            procedure App_S (S : String) is
+            begin
+               for K in S'Range loop
+                  exit when Pos >= Buf'Last;
+                  Pos := Pos + 1;
+                  Buf (Pos) := S (K);
+               end loop;
+            end App_S;
+
+            procedure App_U (V : Unsigned_64) is
+               Tmp : String (1 .. 20);
+               Idx : Natural := 0;
+               Cur : Unsigned_64 := V;
+            begin
+               if Cur = 0 then
+                  App_S ("0");
+                  return;
+               end if;
+               while Cur > 0 and then Idx < Tmp'Last loop
+                  Idx := Idx + 1;
+                  Tmp (Idx) := Character'Val (Character'Pos ('0') + Natural (Cur mod 10));
+                  Cur := Cur / 10;
+               end loop;
+               for K in reverse 1 .. Idx loop
+                  exit when Pos >= Buf'Last;
+                  Pos := Pos + 1;
+                  Buf (Pos) := Tmp (K);
+               end loop;
+            end App_U;
+         begin
+            for C in Core_ID loop
+               Tot_Ops := Tot_Ops + Core_Executed_Ops (C);
+            end loop;
+            Read_CPU_Telemetry (Temp_OK, Temp_C, Pwr_OK, Pwr_MW);
+            App_S ("conn="); App_U (Unsigned_64 (Net_Ctx.TCP.Active_Count));
+            App_S ("/");     App_U (Unsigned_64 (Effective_Max_Conns));
+            App_S (" ho=");  App_U (Unsigned_64 (Net_Ctx.TCP.Half_Open_Count));
+            App_S (" arena="); App_U (Unsigned_64 (Arena_Active_Count));
+            App_S ("/");     App_U (Unsigned_64 (Arena_Capacity));
+            App_S (" buf="); App_U (Unsigned_64 (App_Buf_In_Use));
+            App_S (" sess="); App_U (Unsigned_64 (App_Sess_In_Use));
+            App_S (" ops="); App_U (Tot_Ops);
+            App_S (" temp=");
+            if Temp_OK then
+               App_U (Unsigned_64 (Temp_C)); App_S ("C");
+            else
+               App_S ("N/A");
+            end if;
+            App_S (" pwr=");
+            if Pwr_OK then
+               App_U (Pwr_MW / 1_000); App_S (".");
+               App_U ((Pwr_MW / 100) mod 10); App_S ("W");
+            else
+               App_S ("N/A");
+            end if;
+            Encode_Simple_String (Buf (1 .. Pos), Resp);
+            return;
+         end;
       elsif Arg_Equals_Upper (Cmd.Args (1), "QUIT") then
          Encode_Simple_String ("OK", Resp);
          return;
