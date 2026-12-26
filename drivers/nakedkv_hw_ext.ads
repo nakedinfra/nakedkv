@@ -16,6 +16,14 @@ package NakedKV_HW_Ext is
 
    function Discover_Boot_Node_ID return Node_ID;
 
+   procedure Discover_Boot_IPv4
+     (IP_Out : out Byte_Array;
+      Found  : out Boolean);
+
+   procedure Discover_Boot_Max_Conns
+     (Max_Out : out Natural;
+      Found   : out Boolean);
+
    procedure Print_Platform_Boot_Details;
 
    procedure Init_Watchdog;
@@ -41,5 +49,27 @@ package NakedKV_HW_Ext is
      (Frame_In  : Byte_Array;
       Frame_Len : Positive;
       Sent_OK   : out Boolean);
+
+   procedure Dump_Physical_NIC_Status;
+
+   function Get_TCB_Arena_Base return Unsigned_64;
+
+   procedure Map_TCB_Arena
+     (Base_Phys  : Unsigned_64;
+      Size_Bytes : Unsigned_64;
+      Success    : out Boolean);
+
+   procedure Read_CPU_Telemetry
+     (Temp_Valid  : out Boolean;
+      Temp_C      : out Natural;
+      Power_Valid : out Boolean;
+      Power_MW    : out Unsigned_64);
+
+   function Is_HUD_Active return Boolean;
+
+   procedure Draw_HUD_Line
+     (Line_Idx : Natural;
+      Text     : String;
+      Accent   : Boolean := False);
 
 end NakedKV_HW_Ext;

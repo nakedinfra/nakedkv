@@ -1,37 +1,68 @@
 with System;
 with System.Storage_Elements;        use System.Storage_Elements;
+with NakedCore;
+with NakedCore.Drivers.Serial;
 with NakedCore.Arch.X86_64.IO;       use NakedCore.Arch.X86_64.IO;
 with NakedCore.Arch.X86_64.Platform;
 
 package body NakedKV_E1000 is
 
-   --  Intel 8254x MMIO Register Offsets
-   REG_CTRL   : constant Unsigned_64 := 16#0000#;
-   REG_EERD   : constant Unsigned_64 := 16#0014#;
-   REG_ICR    : constant Unsigned_64 := 16#00C0#;
-   REG_ITR    : constant Unsigned_64 := 16#00C4#;
-   REG_IMC    : constant Unsigned_64 := 16#00D8#;
-   REG_RCTL   : constant Unsigned_64 := 16#0100#;
-   REG_TCTL   : constant Unsigned_64 := 16#0400#;
-   REG_TIPG   : constant Unsigned_64 := 16#0410#;
+   package Ser renames NakedCore.Drivers.Serial;
+
+   --  Intel 8254x / I219-LM (e1000e) MMIO Register Offsets
+   REG_CTRL        : constant Unsigned_64 := 16#0000#;
+   REG_STATUS      : constant Unsigned_64 := 16#0008#;
+   REG_EERD        : constant Unsigned_64 := 16#0014#;
+   REG_CTRL_EXT    : constant Unsigned_64 := 16#0018#;
+   REG_MDIC        : constant Unsigned_64 := 16#0020#;
+   REG_FEXTNVM6    : constant Unsigned_64 := 16#0010#;
+   REG_FEXTNVM7    : constant Unsigned_64 := 16#00E4#;
+   REG_FWSM        : constant Unsigned_64 := 16#5B54#;
+   REG_FEXTNVM9    : constant Unsigned_64 := 16#5B60#;
+   REG_FEXTNVM11   : constant Unsigned_64 := 16#5BBC#;
+   FWSM_ULP_CFG_DONE : constant Unsigned_32 := 16#0000_0400#;
+   FEXTNVM6_REQ_PLL  : constant Unsigned_32 := 16#0000_0100#;
+   FEXTNVM7_DIS_SMB  : constant Unsigned_32 := 16#0000_0020#;
+   REG_ICR         : constant Unsigned_64 := 16#00C0#;
+   REG_ITR         : constant Unsigned_64 := 16#00C4#;
+   REG_IMC         : constant Unsigned_64 := 16#00D8#;
+   REG_RCTL        : constant Unsigned_64 := 16#0100#;
+   REG_TCTL        : constant Unsigned_64 := 16#0400#;
+   REG_TIPG        : constant Unsigned_64 := 16#0410#;
+   REG_MPC         : constant Unsigned_64 := 16#4010#;
+   REG_GPRC        : constant Unsigned_64 := 16#4074#;
+   REG_TPR         : constant Unsigned_64 := 16#40D0#;
+   REG_TPT         : constant Unsigned_64 := 16#40D4#;
+   REG_PHPM        : constant Unsigned_64 := 16#0E14#;
+   REG_EXTCNF_CTRL : constant Unsigned_64 := 16#0F00#;
    REG_RDBAL  : constant Unsigned_64 := 16#2800#;
    REG_RDBAH  : constant Unsigned_64 := 16#2804#;
    REG_RDLEN  : constant Unsigned_64 := 16#2808#;
    REG_RDH    : constant Unsigned_64 := 16#2810#;
    REG_RDT    : constant Unsigned_64 := 16#2818#;
+   REG_RXDCTL : constant Unsigned_64 := 16#2828#;
    REG_TDBAL  : constant Unsigned_64 := 16#3800#;
    REG_TDBAH  : constant Unsigned_64 := 16#3804#;
    REG_TDLEN  : constant Unsigned_64 := 16#3808#;
    REG_TDH    : constant Unsigned_64 := 16#3810#;
    REG_TDT    : constant Unsigned_64 := 16#3818#;
+   REG_TXDCTL : constant Unsigned_64 := 16#3828#;
+   REG_TARC0  : constant Unsigned_64 := 16#3840#;
+   REG_RFCTL  : constant Unsigned_64 := 16#5008#;
    REG_MTA    : constant Unsigned_64 := 16#5200#;
    REG_RAL0   : constant Unsigned_64 := 16#5400#;
    REG_RAH0   : constant Unsigned_64 := 16#5404#;
 
    --  Control & Descriptor Bitmasks
-   CTRL_SLU       : constant Unsigned_32 := 16#0000_0040#;
-   CTRL_ASDE      : constant Unsigned_32 := 16#0000_0020#;
-   CTRL_RST       : constant Unsigned_32 := 16#0400_0000#;
+   CTRL_SLU          : constant Unsigned_32 := 16#0000_0040#;
+   CTRL_ASDE         : constant Unsigned_32 := 16#0000_0020#;
+   CTRL_RST          : constant Unsigned_32 := 16#0400_0000#;
+   CTRL_RFCE         : constant Unsigned_32 := 16#0800_0000#;
+   CTRL_TFCE         : constant Unsigned_32 := 16#1000_0000#;
+   CTRL_EXT_DRV_LOAD : constant Unsigned_32 := 16#1000_0000#;
+   RXDCTL_ENABLE  : constant Unsigned_32 := 16#0200_0000#;
+   TXDCTL_ENABLE  : constant Unsigned_32 := 16#0200_0000#;
+   TARC0_EN       : constant Unsigned_32 := 16#0000_0400#;
 
    RCTL_EN        : constant Unsigned_32 := 16#0000_0002#;
    RCTL_SBP       : constant Unsigned_32 := 16#0000_0004#;
@@ -50,10 +81,9 @@ package body NakedKV_E1000 is
    TX_CMD_RS      : constant Unsigned_8  := 16#08#;
    DESC_STAT_DD   : constant Unsigned_8  := 16#01#;
 
-   Num_Desc : constant := 32;
+   Num_Desc : constant := 256;
    subtype Desc_Index is Natural range 0 .. Num_Desc - 1;
-   type Packet_Buf is array (1 .. 2048) of Byte
-     with Volatile_Components;
+   type Packet_Buf is array (1 .. 2048) of Byte;
 
    type E1000_RX_Desc is record
       Buffer_Addr : Unsigned_64 := 0;
@@ -96,12 +126,12 @@ package body NakedKV_E1000 is
    end record;
 
    type RX_Ring_Array is array (Desc_Index) of aliased E1000_RX_Desc
-     with Alignment => 16, Volatile_Components;
+     with Alignment => 128, Volatile_Components;
    type TX_Ring_Array is array (Desc_Index) of aliased E1000_TX_Desc
-     with Alignment => 16, Volatile_Components;
+     with Alignment => 128, Volatile_Components;
 
    type DMA_Buf_Array is array (Desc_Index) of aliased Packet_Buf
-     with Alignment => 16;
+     with Alignment => 64;
 
    Active_MMIO : Unsigned_64 := 0;
    Driver_Up   : Boolean     := False;
@@ -111,6 +141,14 @@ package body NakedKV_E1000 is
    TX_Bufs     : aliased DMA_Buf_Array;
    RX_Cur      : Desc_Index  := 0;
    TX_Cur      : Desc_Index  := 0;
+   RX_Count    : Unsigned_64 := 0;
+   TX_Count    : Unsigned_64 := 0;
+   Last_RDH    : Unsigned_32 := 16#FFFF_FFFF#;
+   Last_TDH    : Unsigned_32 := 16#FFFF_FFFF#;
+   Last_RX_Cnt : Unsigned_64 := 0;
+   Last_TX_Cnt : Unsigned_64 := 0;
+   Last_ST_LU  : Unsigned_32 := 16#FFFF_FFFF#;
+   Dump_Count  : Natural     := 0;
 
    function Phys_Of (A : System.Address) return Unsigned_64 is
    begin
@@ -126,6 +164,231 @@ package body NakedKV_E1000 is
    begin
       MMIO_Write_32 (Active_MMIO + Off, Val);
    end Write_Reg;
+
+   MDIC_OP_WRITE      : constant Unsigned_32 := 16#0400_0000#;
+   MDIC_OP_READ       : constant Unsigned_32 := 16#0800_0000#;
+   MDIC_READY         : constant Unsigned_32 := 16#1000_0000#;
+   MDIC_ERROR         : constant Unsigned_32 := 16#4000_0000#;
+   EXTCNF_SWFLAG      : constant Unsigned_32 := 16#0000_0020#;
+   PHPM_WAKE_CLEAR    : constant Unsigned_32 := 16#0000_006F#;
+
+   procedure MDIC_Read
+     (PHY_Addr : Unsigned_32;
+      Reg_Addr : Unsigned_32;
+      Data_Out : out Unsigned_16;
+      Ok       : out Boolean)
+   is
+      Cmd : constant Unsigned_32 :=
+        MDIC_OP_READ
+        or Shift_Left (PHY_Addr and 16#1F#, 21)
+        or Shift_Left (Reg_Addr and 16#1F#, 16);
+      Val : Unsigned_32;
+   begin
+      Data_Out := 0;
+      Ok       := False;
+      Write_Reg (REG_MDIC, Cmd);
+      for Poll in 1 .. 50_000 loop
+         pragma Unreferenced (Poll);
+         Val := Read_Reg (REG_MDIC);
+         if (Val and MDIC_READY) /= 0 then
+            if (Val and MDIC_ERROR) = 0 then
+               Data_Out := Unsigned_16 (Val and 16#FFFF#);
+               Ok       := True;
+            end if;
+            return;
+         end if;
+         CPU_Pause;
+      end loop;
+   end MDIC_Read;
+
+   procedure MDIC_Write
+     (PHY_Addr : Unsigned_32;
+      Reg_Addr : Unsigned_32;
+      Data_In  : Unsigned_16;
+      Ok       : out Boolean)
+   is
+      Cmd : constant Unsigned_32 :=
+        MDIC_OP_WRITE
+        or Shift_Left (PHY_Addr and 16#1F#, 21)
+        or Shift_Left (Reg_Addr and 16#1F#, 16)
+        or Unsigned_32 (Data_In);
+      Val : Unsigned_32;
+   begin
+      Ok := False;
+      Write_Reg (REG_MDIC, Cmd);
+      for Poll in 1 .. 50_000 loop
+         pragma Unreferenced (Poll);
+         Val := Read_Reg (REG_MDIC);
+         if (Val and MDIC_READY) /= 0 then
+            Ok := ((Val and MDIC_ERROR) = 0);
+            return;
+         end if;
+         CPU_Pause;
+      end loop;
+   end MDIC_Write;
+
+   procedure Power_Up_I219_PHY is
+      PHPM_Old   : Unsigned_32;
+      PHPM_New   : Unsigned_32;
+      Sw_Owned   : Boolean := False;
+      PHY_Addr   : Unsigned_32 := 1;
+      PHY_Found  : Boolean := False;
+      ID1        : Unsigned_16 := 0;
+      BMCR_Old   : Unsigned_16 := 0;
+      BMCR_New   : Unsigned_16 := 0;
+      BMSR_Val   : Unsigned_16 := 0;
+      Ok         : Boolean := False;
+   begin
+      --  0. Inspect PCH/ME Firmware & ULP state (FWSM / FEXTNVM6/7/9/11)
+      declare
+         FWSM_Val  : constant Unsigned_32 := Read_Reg (REG_FWSM);
+         CEXT_Val  : constant Unsigned_32 := Read_Reg (REG_CTRL_EXT);
+         ECNF_Val  : constant Unsigned_32 := Read_Reg (REG_EXTCNF_CTRL);
+         FN6_Val   : constant Unsigned_32 := Read_Reg (REG_FEXTNVM6);
+         FN7_Val   : constant Unsigned_32 := Read_Reg (REG_FEXTNVM7);
+         FN9_Val   : constant Unsigned_32 := Read_Reg (REG_FEXTNVM9);
+         FN11_Val  : constant Unsigned_32 := Read_Reg (REG_FEXTNVM11);
+      begin
+         Ser.Put_String ("[I219] FWSM=");
+         Ser.Put_Hex_64 (NakedCore.Word_64 (FWSM_Val));
+         Ser.Put_String (" CEXT=");
+         Ser.Put_Hex_64 (NakedCore.Word_64 (CEXT_Val));
+         Ser.Put_String (" ECNF=");
+         Ser.Put_Hex_64 (NakedCore.Word_64 (ECNF_Val));
+         Ser.New_Line;
+         Ser.Put_String ("[I219] FN6=");
+         Ser.Put_Hex_64 (NakedCore.Word_64 (FN6_Val));
+         Ser.Put_String (" FN7=");
+         Ser.Put_Hex_64 (NakedCore.Word_64 (FN7_Val));
+         Ser.Put_String (" FN9=");
+         Ser.Put_Hex_64 (NakedCore.Word_64 (FN9_Val));
+         Ser.Put_String (" FN11=");
+         Ser.Put_Hex_64 (NakedCore.Word_64 (FN11_Val));
+         Ser.New_Line;
+
+         if (FWSM_Val and FWSM_ULP_CFG_DONE) /= 0 then
+            Ser.Put_Line ("[I219] ULP_CFG_DONE=1 -> clearing FEXTNVM6/7 ULP bits...");
+            Write_Reg (REG_FEXTNVM6, FN6_Val or FEXTNVM6_REQ_PLL);
+            Write_Reg (REG_FEXTNVM7, FN7_Val and not FEXTNVM7_DIS_SMB);
+            Memory_Fence;
+            for Poll in 1 .. 50_000 loop
+               pragma Unreferenced (Poll);
+               exit when (Read_Reg (REG_FWSM) and FWSM_ULP_CFG_DONE) = 0;
+               CPU_Pause;
+            end loop;
+            Ser.Put_String ("[I219] FWSM after ULP wake=");
+            Ser.Put_Hex_64 (NakedCore.Word_64 (Read_Reg (REG_FWSM)));
+            Ser.New_Line;
+         elsif (FN6_Val and FEXTNVM6_REQ_PLL) = 0 then
+            --  Per Linux e1000e (ich8lan.c), keep PLL clock requested on I219
+            --  during link bring-up (FN6=0x80000E00 had bit 8 = 0).
+            Write_Reg (REG_FEXTNVM6, FN6_Val or FEXTNVM6_REQ_PLL);
+            Memory_Fence;
+            Ser.Put_String ("[I219] Set FN6.REQ_PLL_CLK -> ");
+            Ser.Put_Hex_64 (NakedCore.Word_64 (Read_Reg (REG_FEXTNVM6)));
+            Ser.New_Line;
+         end if;
+      end;
+
+      --  1. Clear Smart Power Down, LPLU, Non-D0a GbE Disable & Go Link Disconnect
+      PHPM_Old := Read_Reg (REG_PHPM);
+      PHPM_New := PHPM_Old and not PHPM_WAKE_CLEAR;
+      if PHPM_New /= PHPM_Old then
+         Write_Reg (REG_PHPM, PHPM_New);
+         Memory_Fence;
+         PHPM_New := Read_Reg (REG_PHPM);
+      end if;
+
+      Ser.Put_String ("[I219] PHPM=");
+      Ser.Put_Hex_64 (NakedCore.Word_64 (PHPM_Old));
+      Ser.Put_String (" -> ");
+      Ser.Put_Hex_64 (NakedCore.Word_64 (PHPM_New));
+      Ser.New_Line;
+
+      --  2. Acquire EXTCNF_CTRL.SWFLAG (bounded) before touching MDIC
+      for Try in 1 .. 5_000 loop
+         pragma Unreferenced (Try);
+         if (Read_Reg (REG_EXTCNF_CTRL) and EXTCNF_SWFLAG) = 0 then
+            Write_Reg (REG_EXTCNF_CTRL, Read_Reg (REG_EXTCNF_CTRL) or EXTCNF_SWFLAG);
+            if (Read_Reg (REG_EXTCNF_CTRL) and EXTCNF_SWFLAG) /= 0 then
+               Sw_Owned := True;
+               exit;
+            end if;
+         end if;
+         CPU_Pause;
+      end loop;
+
+      --  3. Probe PHY address (I219-LM is typically addr 2, sometimes 1)
+      for Cand in Unsigned_32 range 1 .. 2 loop
+         MDIC_Read (Cand, 2, ID1, Ok);
+         if Ok and then ID1 /= 0 and then ID1 /= 16#FFFF# then
+            PHY_Addr  := Cand;
+            PHY_Found := True;
+            exit;
+         end if;
+      end loop;
+
+      if PHY_Found then
+         declare
+            ANAR_Val  : Unsigned_16 := 0;
+            LPA_Val   : Unsigned_16 := 0;
+            GCTL_Val  : Unsigned_16 := 0;
+            GSTAT_Val : Unsigned_16 := 0;
+         begin
+            --  Advertise symmetric + asymmetric Pause (flow control, matching
+            --  Linux e1000e on I219-LM) alongside 10/100/1000 capabilities.
+            MDIC_Read (PHY_Addr, 4, ANAR_Val, Ok);
+            if Ok and then (ANAR_Val and 16#0C00#) /= 16#0C00# then
+               MDIC_Write (PHY_Addr, 4, ANAR_Val or 16#0C00#, Ok);
+            end if;
+
+            --  Clear POWER_DOWN/ISOLATE if set, and restart AN cleanly once
+            --  with Pause advertised.
+            MDIC_Read (PHY_Addr, 0, BMCR_Old, Ok);
+            if Ok then
+               BMCR_New := (BMCR_Old and not Unsigned_16'(16#0C00#)) or 16#1200#;
+               MDIC_Write (PHY_Addr, 0, BMCR_New, Ok);
+            else
+               BMCR_New := BMCR_Old;
+            end if;
+
+            --  Double-read BMSR (bit 2 is latch-low)
+            MDIC_Read (PHY_Addr, 1, BMSR_Val, Ok);
+            MDIC_Read (PHY_Addr, 1, BMSR_Val, Ok);
+            MDIC_Read (PHY_Addr, 4, ANAR_Val, Ok);
+            MDIC_Read (PHY_Addr, 5, LPA_Val, Ok);
+            MDIC_Read (PHY_Addr, 9, GCTL_Val, Ok);
+            MDIC_Read (PHY_Addr, 10, GSTAT_Val, Ok);
+
+            Ser.Put_String ("[I219] PHY addr=");
+            Ser.Put_U64 (NakedCore.Word_64 (PHY_Addr));
+            Ser.Put_String (" ID1=");
+            Ser.Put_Hex_64 (NakedCore.Word_64 (ID1));
+            Ser.Put_String (" BMCR=");
+            Ser.Put_Hex_64 (NakedCore.Word_64 (BMCR_Old));
+            Ser.Put_String ("->");
+            Ser.Put_Hex_64 (NakedCore.Word_64 (BMCR_New));
+            Ser.Put_String (" BMSR=");
+            Ser.Put_Hex_64 (NakedCore.Word_64 (BMSR_Val));
+            Ser.New_Line;
+            Ser.Put_String ("[I219] ANAR=");
+            Ser.Put_Hex_64 (NakedCore.Word_64 (ANAR_Val));
+            Ser.Put_String (" LPA=");
+            Ser.Put_Hex_64 (NakedCore.Word_64 (LPA_Val));
+            Ser.Put_String (" 1G_C=");
+            Ser.Put_Hex_64 (NakedCore.Word_64 (GCTL_Val));
+            Ser.Put_String (" 1G_S=");
+            Ser.Put_Hex_64 (NakedCore.Word_64 (GSTAT_Val));
+            Ser.New_Line;
+         end;
+      else
+         Ser.Put_Line ("[I219] PHY MDIC probe: no valid PHY ID on addr 1..2");
+      end if;
+
+      if Sw_Owned then
+         Write_Reg (REG_EXTCNF_CTRL, Read_Reg (REG_EXTCNF_CTRL) and not EXTCNF_SWFLAG);
+      end if;
+   end Power_Up_I219_PHY;
 
    procedure Read_EEPROM_Word
      (Word_Addr : Unsigned_8;
@@ -152,16 +415,19 @@ package body NakedKV_E1000 is
    procedure Init_Intel_E1000
      (MMIO_Base : Unsigned_64;
       MAC_Out   : out MAC_Address;
-      Success   : out Boolean)
+      Success   : out Boolean;
+      Is_I219   : Boolean := False)
    is
-      Map_OK  : Boolean;
-      Discard : Unsigned_32;
-      RAL_Val : Unsigned_32;
-      RAH_Val : Unsigned_32;
-      W0, W1, W2 : Unsigned_16;
+      Map_OK      : Boolean;
+      Discard     : Unsigned_32;
+      Pre_RAL_Val : Unsigned_32;
+      Pre_RAH_Val : Unsigned_32;
+      RAL_Val     : Unsigned_32;
+      RAH_Val     : Unsigned_32;
+      W0, W1, W2  : Unsigned_16;
       Ok0, Ok1, Ok2 : Boolean;
-      RX_Phys : Unsigned_64;
-      TX_Phys : Unsigned_64;
+      RX_Phys     : Unsigned_64;
+      TX_Phys     : Unsigned_64;
    begin
       MAC_Out   := (others => 0);
       Success   := False;
@@ -183,26 +449,76 @@ package body NakedKV_E1000 is
 
       Active_MMIO := MMIO_Base;
 
-      --  1. Mask all interrupts & reset controller
+      if Is_I219 then
+         Ser.Put_Line ("[I219] 1: MMIO mapped, reading CTRL/STATUS...");
+         declare
+            C0 : constant Unsigned_32 := Read_Reg (REG_CTRL);
+            S0 : constant Unsigned_32 := Read_Reg (REG_STATUS);
+         begin
+            Ser.Put_String ("[I219] 2: CTRL=");
+            Ser.Put_Hex_64 (NakedCore.Word_64 (C0));
+            Ser.Put_String (" STATUS=");
+            Ser.Put_Hex_64 (NakedCore.Word_64 (S0));
+            Ser.New_Line;
+            if C0 = 16#FFFF_FFFF# then
+               Ser.Put_Line ("[I219] ABORT: CTRL=0xFFFFFFFF (device offline/unpowered)");
+               return;
+            end if;
+         end;
+      end if;
+
+      --  Preserve any UEFI/firmware-populated MAC in RAL0/RAH0 across reset
+      Pre_RAL_Val := Read_Reg (REG_RAL0);
+      Pre_RAH_Val := Read_Reg (REG_RAH0);
+
+      --  1. Mask all interrupts & reset/quiesce controller
+      --     On Intel I219-LM (PCH/CSME), issuing CTRL.RST and immediately
+      --     reading MMIO can stall the IOSF/PCIe bus permanently; instead
+      --     quiesce RX/TX cleanly in place while preserving UEFI PHY state.
       Write_Reg (REG_IMC, 16#FFFF_FFFF#);
-      Write_Reg (REG_CTRL, Read_Reg (REG_CTRL) or CTRL_RST);
-      for Spin in 1 .. 50_000 loop
-         pragma Unreferenced (Spin);
-         exit when (Read_Reg (REG_CTRL) and CTRL_RST) = 0;
-         CPU_Pause;
-      end loop;
+      if Is_I219 then
+         Ser.Put_Line ("[I219] 3: Quiescing RX/TX (skipping CTRL.RST for PCH safety)...");
+         Write_Reg (REG_RCTL, 0);
+         Write_Reg (REG_TCTL, 0);
+         Write_Reg (REG_RXDCTL, Read_Reg (REG_RXDCTL) and not RXDCTL_ENABLE);
+         Write_Reg (REG_TXDCTL, Read_Reg (REG_TXDCTL) and not TXDCTL_ENABLE);
+         Memory_Fence;
+         Ser.Put_Line ("[I219] 4: Quiesce complete, setting SLU + MAC...");
+      else
+         Write_Reg (REG_CTRL, Read_Reg (REG_CTRL) or CTRL_RST);
+         for Spin in 1 .. 20_000 loop
+            pragma Unreferenced (Spin);
+            exit when (Read_Reg (REG_CTRL) and CTRL_RST) = 0;
+            CPU_Pause;
+         end loop;
+      end if;
 
       --  2. Disable interrupts, configure Interrupt Throttling Moderation (ITR),
-      --     and force Link Up (SLU | ASDE)
+      --     and assert Link Up (SLU; plus ASDE on legacy 8254x)
       Write_Reg (REG_IMC, 16#FFFF_FFFF#);
       Discard := Read_Reg (REG_ICR);
       pragma Unreferenced (Discard);
-      Write_Reg (REG_ITR, 250);
-      Write_Reg (REG_CTRL, (Read_Reg (REG_CTRL) or CTRL_SLU or CTRL_ASDE));
+      Write_Reg (REG_ITR, 0);
+      if Is_I219 then
+         Write_Reg (REG_CTRL_EXT, Read_Reg (REG_CTRL_EXT) or CTRL_EXT_DRV_LOAD);
+         Write_Reg (REG_CTRL, Read_Reg (REG_CTRL) or CTRL_SLU or CTRL_RFCE or CTRL_TFCE);
+         Power_Up_I219_PHY;
+         Discard := Read_Reg (REG_STATUS);
+      else
+         Write_Reg (REG_CTRL, Read_Reg (REG_CTRL) or CTRL_SLU or CTRL_ASDE);
+      end if;
 
-      --  3. Discover 6-byte hardware MAC address via RAL0/RAH0 or EEPROM EERD
+      --  3. Discover 6-byte hardware MAC address via RAL0/RAH0, pre-reset copy,
+      --     or EEPROM EERD (8254x only)
       RAL_Val := Read_Reg (REG_RAL0);
       RAH_Val := Read_Reg (REG_RAH0);
+      if (RAL_Val = 0 and then (RAH_Val and 16#FFFF#) = 0)
+        and then (Pre_RAL_Val /= 0 or else (Pre_RAH_Val and 16#FFFF#) /= 0)
+      then
+         RAL_Val := Pre_RAL_Val;
+         RAH_Val := Pre_RAH_Val;
+      end if;
+
       if RAL_Val /= 0 or else (RAH_Val and 16#FFFF#) /= 0 then
          MAC_Out (1) := Byte (RAL_Val and 16#FF#);
          MAC_Out (2) := Byte (Shift_Right (RAL_Val, 8) and 16#FF#);
@@ -210,7 +526,7 @@ package body NakedKV_E1000 is
          MAC_Out (4) := Byte (Shift_Right (RAL_Val, 24) and 16#FF#);
          MAC_Out (5) := Byte (RAH_Val and 16#FF#);
          MAC_Out (6) := Byte (Shift_Right (RAH_Val, 8) and 16#FF#);
-      else
+      elsif not Is_I219 then
          Read_EEPROM_Word (0, W0, Ok0);
          Read_EEPROM_Word (1, W1, Ok1);
          Read_EEPROM_Word (2, W2, Ok2);
@@ -224,6 +540,8 @@ package body NakedKV_E1000 is
          else
             MAC_Out := (16#52#, 16#54#, 16#00#, 16#12#, 16#34#, 16#57#);
          end if;
+      else
+         MAC_Out := (16#52#, 16#54#, 16#00#, 16#12#, 16#34#, 16#57#);
       end if;
 
       Write_Reg
@@ -255,12 +573,26 @@ package body NakedKV_E1000 is
       end loop;
       RX_Cur  := 0;
       RX_Phys := Phys_Of (RX_Ring (0)'Address);
+      if Is_I219 then
+         Write_Reg (REG_RFCTL, 0);
+      end if;
       Write_Reg (REG_RDBAL, Unsigned_32 (RX_Phys and 16#FFFF_FFFF#));
       Write_Reg (REG_RDBAH, Unsigned_32 (Shift_Right (RX_Phys, 32)));
       Write_Reg (REG_RDLEN, Unsigned_32 (Num_Desc * 16));
       Write_Reg (REG_RDH, 0);
       Write_Reg (REG_RDT, 0);
+      if Is_I219 then
+         Write_Reg (REG_RXDCTL, Read_Reg (REG_RXDCTL) or RXDCTL_ENABLE);
+         for Spin in 1 .. 10_000 loop
+            pragma Unreferenced (Spin);
+            exit when (Read_Reg (REG_RXDCTL) and RXDCTL_ENABLE) /= 0;
+            CPU_Pause;
+         end loop;
+      end if;
       Memory_Fence;
+      if Is_I219 then
+         Ser.Put_Line ("[I219] 5: Setting up RX DMA ring...");
+      end if;
       Write_Reg
         (REG_RCTL,
          RCTL_EN or RCTL_SBP or RCTL_UPE or RCTL_MPE or RCTL_BAM or RCTL_SECRC);
@@ -281,15 +613,25 @@ package body NakedKV_E1000 is
       end loop;
       TX_Cur  := 0;
       TX_Phys := Phys_Of (TX_Ring (0)'Address);
+      if Is_I219 then
+         Ser.Put_Line ("[I219] 6: Setting up TX DMA ring...");
+      end if;
       Write_Reg (REG_TDBAL, Unsigned_32 (TX_Phys and 16#FFFF_FFFF#));
       Write_Reg (REG_TDBAH, Unsigned_32 (Shift_Right (TX_Phys, 32)));
       Write_Reg (REG_TDLEN, Unsigned_32 (Num_Desc * 16));
       Write_Reg (REG_TDH, 0);
       Write_Reg (REG_TDT, 0);
       Write_Reg (REG_TIPG, 16#0060_200A#);
+      if Is_I219 then
+         Write_Reg (REG_TARC0, Read_Reg (REG_TARC0) or TARC0_EN);
+         Write_Reg (REG_TXDCTL, Read_Reg (REG_TXDCTL) or TXDCTL_ENABLE);
+      end if;
       Write_Reg (REG_TCTL, TCTL_EN or TCTL_PSP or TCTL_CT_15 or TCTL_COLD_FULL);
 
       Memory_Fence;
+      if Is_I219 then
+         Ser.Put_Line ("[I219] 7: Ready!");
+      end if;
       Driver_Up := True;
       Success   := True;
    end Init_Intel_E1000;
@@ -331,6 +673,7 @@ package body NakedKV_E1000 is
          end loop;
          Frame_Len := Len;
          Received  := True;
+         RX_Count  := RX_Count + 1;
       end if;
 
       for I in 1 .. Len loop
@@ -365,12 +708,14 @@ package body NakedKV_E1000 is
       Actual_Len := (if Frame_Len > Max_Eth_Frame_Size then Max_Eth_Frame_Size else Frame_Len);
       Wire_Len   := (if Actual_Len < 60 then 60 else Actual_Len);
 
-      for I in 1 .. Wire_Len loop
-         TX_Bufs (TX_Cur)(I) := 0;
-      end loop;
       for I in 0 .. Actual_Len - 1 loop
          TX_Bufs (TX_Cur)(1 + I) := Frame_In (Frame_In'First + I);
       end loop;
+      if Actual_Len < Wire_Len then
+         for I in Actual_Len + 1 .. Wire_Len loop
+            TX_Bufs (TX_Cur)(I) := 0;
+         end loop;
+      end if;
 
       TX_Ring (TX_Cur).Length := Unsigned_16 (Wire_Len);
       TX_Ring (TX_Cur).CMD    := TX_CMD_EOP or TX_CMD_IFCS or TX_CMD_RS;
@@ -379,7 +724,97 @@ package body NakedKV_E1000 is
 
       TX_Cur := (TX_Cur + 1) mod Num_Desc;
       Write_Reg (REG_TDT, Unsigned_32 (TX_Cur));
-      Sent_OK := True;
+      TX_Count := TX_Count + 1;
+      Sent_OK  := True;
    end E1000_Transmit_Frame;
+
+   procedure E1000_Dump_Status_If_Changed is
+      ST    : Unsigned_32;
+      LU    : Unsigned_32;
+      RDH   : Unsigned_32;
+      RDT   : Unsigned_32;
+      TDH   : Unsigned_32;
+      TDT   : Unsigned_32;
+      TPR   : Unsigned_32;
+      GPRC  : Unsigned_32;
+      MPC   : Unsigned_32;
+      TPT   : Unsigned_32;
+      BMSR  : Unsigned_16 := 0;
+      Ok    : Boolean := False;
+   begin
+      if not Driver_Up or else Dump_Count >= 2 then
+         return;
+      end if;
+      ST   := Read_Reg (REG_STATUS);
+      LU   := ST and 16#02#;
+      RDH  := Read_Reg (REG_RDH);
+      RDT  := Read_Reg (REG_RDT);
+      TDH  := Read_Reg (REG_TDH);
+      TDT  := Read_Reg (REG_TDT);
+      TPR  := Read_Reg (REG_TPR);
+      GPRC := Read_Reg (REG_GPRC);
+      MPC  := Read_Reg (REG_MPC);
+      TPT  := Read_Reg (REG_TPT);
+
+      --  Double-read BMSR (latched-low link status bit 2)
+      MDIC_Read (2, 1, BMSR, Ok);
+      MDIC_Read (2, 1, BMSR, Ok);
+
+      if Dump_Count < 2
+        or else LU /= Last_ST_LU
+        or else RDH /= Last_RDH
+        or else TDH /= Last_TDH
+        or else RX_Count /= Last_RX_Cnt
+        or else TX_Count /= Last_TX_Cnt
+      then
+         Last_ST_LU  := LU;
+         Last_RDH    := RDH;
+         Last_TDH    := TDH;
+         Last_RX_Cnt := RX_Count;
+         Last_TX_Cnt := TX_Count;
+         Dump_Count  := Dump_Count + 1;
+
+         declare
+            LPA_Now : Unsigned_16 := 0;
+            GS_Now  : Unsigned_16 := 0;
+         begin
+            MDIC_Read (2, 5, LPA_Now, Ok);
+            MDIC_Read (2, 10, GS_Now, Ok);
+
+            Ser.Put_String ("[NIC ] ST=");
+            Ser.Put_Hex_64 (NakedCore.Word_64 (ST));
+            Ser.Put_String (" LU=");
+            Ser.Put_U64 (NakedCore.Word_64 (Shift_Right (LU, 1)));
+            Ser.Put_String (" BMSR=");
+            Ser.Put_Hex_64 (NakedCore.Word_64 (BMSR));
+            Ser.Put_String (" LPA=");
+            Ser.Put_Hex_64 (NakedCore.Word_64 (LPA_Now));
+            Ser.Put_String (" 1GS=");
+            Ser.Put_Hex_64 (NakedCore.Word_64 (GS_Now));
+            Ser.New_Line;
+         end;
+         Ser.Put_String ("[CNT ] RDH=");
+         Ser.Put_U64 (NakedCore.Word_64 (RDH));
+         Ser.Put_String (" RDT=");
+         Ser.Put_U64 (NakedCore.Word_64 (RDT));
+         Ser.Put_String (" TDH=");
+         Ser.Put_U64 (NakedCore.Word_64 (TDH));
+         Ser.Put_String (" TDT=");
+         Ser.Put_U64 (NakedCore.Word_64 (TDT));
+         Ser.Put_String (" TPR=");
+         Ser.Put_U64 (NakedCore.Word_64 (TPR));
+         Ser.Put_String (" GPRC=");
+         Ser.Put_U64 (NakedCore.Word_64 (GPRC));
+         Ser.Put_String (" MPC=");
+         Ser.Put_U64 (NakedCore.Word_64 (MPC));
+         Ser.Put_String (" TPT=");
+         Ser.Put_U64 (NakedCore.Word_64 (TPT));
+         Ser.Put_String (" RX=");
+         Ser.Put_U64 (NakedCore.Word_64 (RX_Count));
+         Ser.Put_String (" TX=");
+         Ser.Put_U64 (NakedCore.Word_64 (TX_Count));
+         Ser.New_Line;
+      end if;
+   end E1000_Dump_Status_If_Changed;
 
 end NakedKV_E1000;

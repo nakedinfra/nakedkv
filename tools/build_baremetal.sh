@@ -114,17 +114,23 @@ build_node_iso() {
   local node_id="$1"
   local iso_root="$2"
   local out_iso="$3"
+  local extra_args="${4:-}"
 
+  rm -rf "${iso_root}"
+  mkdir -p "${iso_root}/boot/grub"
   cp "${BUILD_DIR}/nakedkv.elf" "${iso_root}/boot/nakedkv.elf"
   cat > "${iso_root}/boot/grub/grub.cfg" << EOF
 serial --unit=0 --speed=115200
 terminal_input serial console
 terminal_output serial console
+insmod all_video
+set gfxmode=1024x768x32,auto
+set gfxpayload=keep
 set timeout=0
 set default=0
 
 menuentry "NakedKV Bare-Metal Appliance on NakedCore (Node ${node_id})" {
-    multiboot2 /boot/nakedkv.elf node=${node_id}
+    multiboot2 /boot/nakedkv.elf node=${node_id}${extra_args:+ ${extra_args}}
     boot
 }
 EOF
@@ -135,10 +141,11 @@ EOF
   fi
 }
 
-echo "[BARE-METAL:x86_64] Packaging bootable Multiboot2 appliance ISOs (Node 1 & Node 2)..."
+echo "[BARE-METAL:x86_64] Packaging bootable Multiboot2 appliance ISOs (Node 1, Node 2 & UEFI)..."
 build_node_iso 1 "${ISO_ROOT1}" "${BUILD_DIR}/nakedkv.iso"
 build_node_iso 2 "${ISO_ROOT2}" "${BUILD_DIR}/nakedkv_node2.iso"
-ls -lh "${BUILD_DIR}/nakedkv.elf" "${BUILD_DIR}/nakedkv.iso" "${BUILD_DIR}/nakedkv_node2.iso"
+build_node_iso 1 "${BUILD_DIR}/isoroot_uefi" "${BUILD_DIR}/nakedkv_uefi.iso" "ip=192.168.50.2"
+ls -lh "${BUILD_DIR}/nakedkv.elf" "${BUILD_DIR}/nakedkv.iso" "${BUILD_DIR}/nakedkv_uefi.iso" "${BUILD_DIR}/nakedkv_node2.iso"
 
 # 2. Build ARM64 (aarch64) Bare-Metal Image when aarch64-elf toolchain is available
 if has_arch_toolchain "aarch64"; then

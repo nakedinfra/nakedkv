@@ -1,3 +1,4 @@
+with System.Storage_Elements; use System.Storage_Elements;
 with NakedCore;
 with NakedCore.Boot;
 with NakedCore.CPU;
@@ -8,7 +9,9 @@ with NakedKV_Tenancy;  use NakedKV_Tenancy;
 with NakedKV_Auth;     use NakedKV_Auth;
 with NakedKV_Sharding; use NakedKV_Sharding;
 with NakedKV_RESP;     use NakedKV_RESP;
-with NakedKV_NIC;      use NakedKV_NIC;
+with NakedKV_NIC;       use NakedKV_NIC;
+with NakedKV_RSS;       use NakedKV_RSS;
+with NakedKV_TCB_Arena; use NakedKV_TCB_Arena;
 
 package body NakedKV_Bare_Net is
 
@@ -17,13 +20,49 @@ package body NakedKV_Bare_Net is
    package NCTCP renames NakedCore.Networking.TCP;
    package NCStk renames NakedCore.Networking.Stack;
 
-   Net_Ctx         : NCStk.Network_Context;
+   --  High-RAM layout (relocatable below Get_TCB_Arena_Base, fits < 512 MiB):
+   --    Net_Ctx   : Base - 208 MiB .. Base -  80 MiB (128 MiB for 1M TCP + 2M hash)
+   --    App_Conns : Base -  80 MiB .. Base           ( 80 MiB for 1M decoupled conns)
+   --    TCB_Arena : Base           .. Base + 128 MiB (128 MiB on >=8 GiB RAM)
+   Net_Ctx_Arena_Phys   : constant Unsigned_64 := Get_TCB_Arena_Base - 16#0D00_0000#;
+   App_Conns_Arena_Phys : constant Unsigned_64 := Get_TCB_Arena_Base - 16#0500_0000#;
+   Net_Arena_Map_Bytes  : constant Unsigned_64 := 16#0D00_0000#; -- 208 MiB
+
+   Net_Ctx         : NCStk.Network_Context
+     with Address => To_Address (Integer_Address (Net_Ctx_Arena_Phys));
+   pragma Import (Ada, Net_Ctx);
+
+   Global_RSS      : RSS_Context;
    Our_Ident_Seed  : Bytes_32_Array := (others => 0);
    Entropy_Counter : Unsigned_64    := 1;
 
-   Max_App_Rx_Stream   : constant := 4_096;
-   Max_App_Tx_Pending  : constant := 8_192;
-   Max_Frames_Per_Poll : constant := 4;
+   App_Buf_Pool_Size    : constant := 128;
+   App_Sess_Pool_Size   : constant := 256;
+   Max_App_Rx_Stream    : constant := 8_192;
+   Max_App_Tx_Pending   : constant := 16_384;
+   Max_Frames_Per_Poll  : constant := 64;
+
+   subtype App_Buf_Slot_ID  is Natural  range 0 .. App_Buf_Pool_Size;
+   subtype App_Buf_Index    is Positive range 1 .. App_Buf_Pool_Size;
+   subtype App_Sess_Slot_ID is Natural  range 0 .. App_Sess_Pool_Size;
+   subtype App_Sess_Index   is Positive range 1 .. App_Sess_Pool_Size;
+   No_App_Buf  : constant App_Buf_Slot_ID  := 0;
+   No_App_Sess : constant App_Sess_Slot_ID := 0;
+
+   type App_Buf_Block is record
+      Rx_Buf : Byte_Array (1 .. Max_App_Rx_Stream)  := (others => 0);
+      Tx_Buf : Byte_Array (1 .. Max_App_Tx_Pending) := (others => 0);
+   end record;
+
+   type App_Sess_Block is record
+      Session   : Session_Context      := Unauthenticated_Session;
+      AEAD_Chan : AEAD_Channel_Context := Empty_AEAD_Channel;
+   end record;
+
+   App_Buf_Pool  : array (App_Buf_Index)  of App_Buf_Block;
+   App_Buf_Used  : array (App_Buf_Index)  of Boolean := (others => False);
+   App_Sess_Pool : array (App_Sess_Index) of App_Sess_Block;
+   App_Sess_Used : array (App_Sess_Index) of Boolean := (others => False);
 
    type Port_Role is (Port_Unknown, Port_Data_Plain, Port_Mgmt_Signed, Port_Data_AEAD);
 
@@ -34,15 +73,133 @@ package body NakedKV_Bare_Net is
       Local_Port    : NC.Word_16           := 0;
       Remote_Port   : NC.Word_16           := 0;
       Remote_IP     : NCNet.IPv4_Address   := NCNet.Zero_IPv4;
-      Session       : Session_Context      := Unauthenticated_Session;
-      AEAD_Chan     : AEAD_Channel_Context := Empty_AEAD_Channel;
-      Rx_Buf        : Byte_Array (1 .. Max_App_Rx_Stream)  := (others => 0);
+      Buf_Slot      : App_Buf_Slot_ID      := No_App_Buf;
+      Sess_Slot     : App_Sess_Slot_ID     := No_App_Sess;
+      TCB_Slot      : TCB_Slot_ID          := No_TCB_Slot;
       Rx_Len        : Natural              := 0;
-      Tx_Buf        : Byte_Array (1 .. Max_App_Tx_Pending) := (others => 0);
       Tx_Len        : Natural              := 0;
+      --  Decoupled compact auth state (~24 B/conn) so 100K authenticated
+      --  SET/GET connections need zero App_Sess_Pool blocks unless MULTI/TLS.
+      Auth_Ok       : Boolean              := False;
+      Auth_Role     : Role_Type            := Role_None;
+      Auth_Proto    : Resp_Proto_Ver       := Proto_RESP2;
+      Auth_Tenant   : Opt_Tenant_ID        := No_Tenant;
+      Auth_Epoch    : Epoch_Type           := 0;
+      Auth_Cred_Gen : Cred_Gen_Type        := 0;
+      Auth_Expires  : Tick_Type            := No_Expiration;
    end record;
 
-   App_Conns : array (NCTCP.Connection_ID) of App_Connection_State;
+   --  Reusable scratch Session_Context for non-MULTI plain RESP commands
+   Scratch_Session : Session_Context := Unauthenticated_Session;
+
+   type App_Conn_Array is array (NCTCP.Connection_ID) of App_Connection_State;
+
+   App_Conns : App_Conn_Array
+     with Address => To_Address (Integer_Address (App_Conns_Arena_Phys));
+   pragma Import (Ada, App_Conns);
+
+   --  O(active) list of Bound/pending connections so Poll_And_Process_Packet
+   --  never scans all 1,048,576 slots on every Ethernet frame!
+   Max_Pending_List    : constant := 256;
+   Pending_CIDs        : array (1 .. Max_Pending_List) of NCTCP.Optional_Conn :=
+     (others => NCTCP.No_Connection);
+   Pending_Count       : Natural := 0;
+   Sweep_Cursor        : NCTCP.Connection_ID := 1;
+   Effective_Max_Conns : Positive := NCTCP.Max_TCP_Connections;
+
+   procedure Track_Pending_CID (CID : NCTCP.Connection_ID) is
+   begin
+      for I in 1 .. Pending_Count loop
+         if Pending_CIDs (I) = CID then
+            return;
+         end if;
+      end loop;
+      if Pending_Count < Max_Pending_List then
+         Pending_Count := Pending_Count + 1;
+         Pending_CIDs (Pending_Count) := CID;
+      end if;
+   end Track_Pending_CID;
+
+   procedure Untrack_Pending_CID (CID : NCTCP.Connection_ID) is
+   begin
+      for I in 1 .. Pending_Count loop
+         if Pending_CIDs (I) = CID then
+            Pending_CIDs (I) := Pending_CIDs (Pending_Count);
+            Pending_CIDs (Pending_Count) := NCTCP.No_Connection;
+            Pending_Count := Pending_Count - 1;
+            return;
+         end if;
+      end loop;
+   end Untrack_Pending_CID;
+
+   procedure Free_App_Sess (CID : NCTCP.Connection_ID) is
+      S : constant App_Sess_Slot_ID := App_Conns (CID).Sess_Slot;
+   begin
+      if S /= No_App_Sess then
+         Sanitize_AEAD_Channel (App_Sess_Pool (S).AEAD_Chan);
+         App_Sess_Pool (S).Session   := Unauthenticated_Session;
+         App_Sess_Pool (S).AEAD_Chan := Empty_AEAD_Channel;
+         App_Sess_Used (S)           := False;
+         App_Conns (CID).Sess_Slot   := No_App_Sess;
+      end if;
+   end Free_App_Sess;
+
+   procedure Ensure_App_Sess (CID : NCTCP.Connection_ID; Ok : out Boolean) is
+   begin
+      if App_Conns (CID).Sess_Slot /= No_App_Sess then
+         Ok := True;
+         return;
+      end if;
+      for S in App_Sess_Index loop
+         if not App_Sess_Used (S) then
+            App_Sess_Used (S)                 := True;
+            App_Sess_Pool (S).Session         := Unauthenticated_Session;
+            App_Sess_Pool (S).Session.Conn_ID := Natural (CID);
+            App_Sess_Pool (S).AEAD_Chan       := Empty_AEAD_Channel;
+            App_Conns (CID).Sess_Slot         := S;
+            Ok                                := True;
+            return;
+         end if;
+      end loop;
+      Ok := False;
+   end Ensure_App_Sess;
+
+   procedure Free_App_Buf (CID : NCTCP.Connection_ID) is
+      S : constant App_Buf_Slot_ID := App_Conns (CID).Buf_Slot;
+   begin
+      if S /= No_App_Buf then
+         App_Buf_Used (S)         := False;
+         App_Conns (CID).Buf_Slot := No_App_Buf;
+      end if;
+      App_Conns (CID).Rx_Len := 0;
+      App_Conns (CID).Tx_Len := 0;
+   end Free_App_Buf;
+
+   procedure Maybe_Free_App_Buf (CID : NCTCP.Connection_ID) is
+   begin
+      if App_Conns (CID).Rx_Len = 0 and then App_Conns (CID).Tx_Len = 0 then
+         Free_App_Buf (CID);
+      end if;
+   end Maybe_Free_App_Buf;
+
+   procedure Ensure_App_Buf (CID : NCTCP.Connection_ID; Ok : out Boolean) is
+   begin
+      if App_Conns (CID).Buf_Slot /= No_App_Buf then
+         Ok := True;
+         return;
+      end if;
+      for S in App_Buf_Index loop
+         if not App_Buf_Used (S) then
+            App_Buf_Used (S)         := True;
+            App_Conns (CID).Buf_Slot := S;
+            App_Conns (CID).Rx_Len   := 0;
+            App_Conns (CID).Tx_Len   := 0;
+            Ok                       := True;
+            return;
+         end if;
+      end loop;
+      Ok := False;
+   end Ensure_App_Buf;
 
    ---------------------------------------------------------------------------
    --  Portable Multicore AP Shard Execution Mailbox (via NakedCore.CPU)    --
@@ -194,7 +351,11 @@ package body NakedKV_Bare_Net is
       NC_MAC : NCNet.MAC_Address;
       NC_IP  : NCNet.IPv4_Address;
       St     : NC.Status_Code;
+      Map_OK : Boolean;
    begin
+      Map_TCB_Arena (Net_Ctx_Arena_Phys, Net_Arena_Map_Bytes, Map_OK);
+      pragma Assert (Map_OK);
+
       for I in 1 .. 6 loop
          NC_MAC (I) := Local_MAC (I);
       end loop;
@@ -203,7 +364,33 @@ package body NakedKV_Bare_Net is
       end loop;
 
       Our_Ident_Seed := Server_Ident_Seed;
-      App_Conns      := (others => (others => <>));
+      for S in App_Buf_Index loop
+         App_Buf_Used (S) := False;
+      end loop;
+      for S in App_Sess_Index loop
+         App_Sess_Used (S) := False;
+      end loop;
+      Pending_Count := 0;
+      for CID in NCTCP.Connection_ID loop
+         App_Conns (CID).Bound         := False;
+         App_Conns (CID).Aborted       := False;
+         App_Conns (CID).Role          := Port_Unknown;
+         App_Conns (CID).Local_Port    := 0;
+         App_Conns (CID).Remote_Port   := 0;
+         App_Conns (CID).Remote_IP     := NCNet.Zero_IPv4;
+         App_Conns (CID).Buf_Slot      := No_App_Buf;
+         App_Conns (CID).Sess_Slot     := No_App_Sess;
+         App_Conns (CID).TCB_Slot      := No_TCB_Slot;
+         App_Conns (CID).Rx_Len        := 0;
+         App_Conns (CID).Tx_Len        := 0;
+         App_Conns (CID).Auth_Ok       := False;
+         App_Conns (CID).Auth_Role     := Role_None;
+         App_Conns (CID).Auth_Proto    := Proto_RESP2;
+         App_Conns (CID).Auth_Tenant   := No_Tenant;
+         App_Conns (CID).Auth_Epoch    := 0;
+         App_Conns (CID).Auth_Cred_Gen := 0;
+         App_Conns (CID).Auth_Expires  := No_Expiration;
+      end loop;
 
       NCStk.Initialize
         (Ctx       => Net_Ctx,
@@ -221,13 +408,45 @@ package body NakedKV_Bare_Net is
    is
    begin
       if App_Conns (CID).Bound then
-         if App_Conns (CID).Session.Authenticated
-           and then App_Conns (CID).Session.Tenant in Tenant_ID
-         then
-            Close_Connection (Inst.Tenants, App_Conns (CID).Session.Tenant);
+         declare
+            SS : constant App_Sess_Slot_ID := App_Conns (CID).Sess_Slot;
+         begin
+            if SS /= No_App_Sess
+              and then App_Sess_Pool (SS).Session.Authenticated
+              and then App_Sess_Pool (SS).Session.Tenant in Tenant_ID
+            then
+               Close_Connection (Inst.Tenants, App_Sess_Pool (SS).Session.Tenant);
+            elsif App_Conns (CID).Auth_Ok
+              and then App_Conns (CID).Auth_Tenant in Tenant_ID
+            then
+               Close_Connection (Inst.Tenants, App_Conns (CID).Auth_Tenant);
+            end if;
+         end;
+         Free_App_Sess (CID);
+         Free_App_Buf (CID);
+         Untrack_Pending_CID (CID);
+         if App_Conns (CID).TCB_Slot /= No_TCB_Slot then
+            Free_TCB (App_Conns (CID).TCB_Slot);
+            App_Conns (CID).TCB_Slot := No_TCB_Slot;
          end if;
-         Sanitize_AEAD_Channel (App_Conns (CID).AEAD_Chan);
-         App_Conns (CID) := (others => <>);
+         App_Conns (CID).Bound         := False;
+         App_Conns (CID).Aborted       := False;
+         App_Conns (CID).Role          := Port_Unknown;
+         App_Conns (CID).Local_Port    := 0;
+         App_Conns (CID).Remote_Port   := 0;
+         App_Conns (CID).Remote_IP     := NCNet.Zero_IPv4;
+         App_Conns (CID).Buf_Slot      := No_App_Buf;
+         App_Conns (CID).Sess_Slot     := No_App_Sess;
+         App_Conns (CID).TCB_Slot      := No_TCB_Slot;
+         App_Conns (CID).Rx_Len        := 0;
+         App_Conns (CID).Tx_Len        := 0;
+         App_Conns (CID).Auth_Ok       := False;
+         App_Conns (CID).Auth_Role     := Role_None;
+         App_Conns (CID).Auth_Proto    := Proto_RESP2;
+         App_Conns (CID).Auth_Tenant   := No_Tenant;
+         App_Conns (CID).Auth_Epoch    := 0;
+         App_Conns (CID).Auth_Cred_Gen := 0;
+         App_Conns (CID).Auth_Expires  := No_Expiration;
       end if;
    end Release_App_Conn;
 
@@ -259,12 +478,31 @@ package body NakedKV_Bare_Net is
       if not App_Conns (CID).Bound
         and then TC.State in NCTCP.TCP_Established | NCTCP.TCP_Close_Wait
       then
-         App_Conns (CID)             := (others => <>);
-         App_Conns (CID).Bound       := True;
-         App_Conns (CID).Local_Port  := TC.Local_Port;
-         App_Conns (CID).Remote_Port := TC.Remote_Port;
+         declare
+            T_Slot : TCB_Slot_ID := No_TCB_Slot;
+            T_OK   : Boolean     := False;
+         begin
+            Alloc_TCB (T_Slot, T_OK);
+            pragma Unreferenced (T_OK);
+            App_Conns (CID).Bound         := True;
+            App_Conns (CID).Aborted       := False;
+            App_Conns (CID).Role          := Port_Unknown;
+            App_Conns (CID).Buf_Slot      := No_App_Buf;
+            App_Conns (CID).Sess_Slot     := No_App_Sess;
+            App_Conns (CID).TCB_Slot      := T_Slot;
+            App_Conns (CID).Rx_Len        := 0;
+            App_Conns (CID).Tx_Len        := 0;
+            App_Conns (CID).Auth_Ok       := False;
+            App_Conns (CID).Auth_Role     := Role_None;
+            App_Conns (CID).Auth_Proto    := Proto_RESP2;
+            App_Conns (CID).Auth_Tenant   := No_Tenant;
+            App_Conns (CID).Auth_Epoch    := 0;
+            App_Conns (CID).Auth_Cred_Gen := 0;
+            App_Conns (CID).Auth_Expires  := No_Expiration;
+            App_Conns (CID).Local_Port  := TC.Local_Port;
+            App_Conns (CID).Remote_Port := TC.Remote_Port;
+         end;
          App_Conns (CID).Remote_IP   := TC.Remote_IP;
-         App_Conns (CID).Session.Conn_ID := Natural (CID);
          if TC.Local_Port = NC.Word_16 (Default_RESP_Port) then
             App_Conns (CID).Role := Port_Data_Plain;
          elsif TC.Local_Port = NC.Word_16 (Default_Mgmt_Port) then
@@ -297,53 +535,76 @@ package body NakedKV_Bare_Net is
    end Generate_Ephemeral_Entropy;
 
    procedure Shift_Rx_Buffer (CID : NCTCP.Connection_ID; Consumed : Natural) is
+      S : constant App_Buf_Slot_ID := App_Conns (CID).Buf_Slot;
    begin
+      if S = No_App_Buf then
+         App_Conns (CID).Rx_Len := 0;
+         return;
+      end if;
       if Consumed < App_Conns (CID).Rx_Len then
          declare
             Rem_B : constant Natural := App_Conns (CID).Rx_Len - Consumed;
          begin
             for K in 1 .. Rem_B loop
-               App_Conns (CID).Rx_Buf (K) := App_Conns (CID).Rx_Buf (Consumed + K);
+               App_Buf_Pool (S).Rx_Buf (K) := App_Buf_Pool (S).Rx_Buf (Consumed + K);
             end loop;
             for K in Rem_B + 1 .. App_Conns (CID).Rx_Len loop
-               App_Conns (CID).Rx_Buf (K) := 0;
+               App_Buf_Pool (S).Rx_Buf (K) := 0;
             end loop;
             App_Conns (CID).Rx_Len := Rem_B;
          end;
       else
-         App_Conns (CID).Rx_Buf := (others => 0);
+         for K in 1 .. App_Conns (CID).Rx_Len loop
+            App_Buf_Pool (S).Rx_Buf (K) := 0;
+         end loop;
          App_Conns (CID).Rx_Len := 0;
+         Maybe_Free_App_Buf (CID);
       end if;
    end Shift_Rx_Buffer;
 
    procedure Shift_Tx_Buffer (CID : NCTCP.Connection_ID; Sent : Natural) is
+      S : constant App_Buf_Slot_ID := App_Conns (CID).Buf_Slot;
    begin
+      if S = No_App_Buf then
+         App_Conns (CID).Tx_Len := 0;
+         return;
+      end if;
       if Sent < App_Conns (CID).Tx_Len then
          declare
             Rem_B : constant Natural := App_Conns (CID).Tx_Len - Sent;
          begin
             for K in 1 .. Rem_B loop
-               App_Conns (CID).Tx_Buf (K) := App_Conns (CID).Tx_Buf (Sent + K);
+               App_Buf_Pool (S).Tx_Buf (K) := App_Buf_Pool (S).Tx_Buf (Sent + K);
             end loop;
             for K in Rem_B + 1 .. App_Conns (CID).Tx_Len loop
-               App_Conns (CID).Tx_Buf (K) := 0;
+               App_Buf_Pool (S).Tx_Buf (K) := 0;
             end loop;
             App_Conns (CID).Tx_Len := Rem_B;
          end;
       else
-         App_Conns (CID).Tx_Buf := (others => 0);
+         for K in 1 .. App_Conns (CID).Tx_Len loop
+            App_Buf_Pool (S).Tx_Buf (K) := 0;
+         end loop;
          App_Conns (CID).Tx_Len := 0;
+         Maybe_Free_App_Buf (CID);
       end if;
    end Shift_Tx_Buffer;
 
    procedure Queue_Tx_Bytes (CID : NCTCP.Connection_ID; Bytes : Byte_Array) is
+      Has_Buf : Boolean;
+      S       : App_Buf_Slot_ID;
    begin
       if Bytes'Length = 0 then
          return;
       end if;
+      Ensure_App_Buf (CID, Has_Buf);
+      if not Has_Buf then
+         return;
+      end if;
+      S := App_Conns (CID).Buf_Slot;
       if App_Conns (CID).Tx_Len + Bytes'Length <= Max_App_Tx_Pending then
          for I in 0 .. Bytes'Length - 1 loop
-            App_Conns (CID).Tx_Buf (App_Conns (CID).Tx_Len + 1 + I) :=
+            App_Buf_Pool (S).Tx_Buf (App_Conns (CID).Tx_Len + 1 + I) :=
               Bytes (Bytes'First + I);
          end loop;
          App_Conns (CID).Tx_Len := App_Conns (CID).Tx_Len + Bytes'Length;
@@ -352,40 +613,48 @@ package body NakedKV_Bare_Net is
 
    procedure Flush_Conn_TX (CID : NCTCP.Connection_ID; Now_Ms : NC.Word_64) is
       use type NC.Status_Code;
+      S : App_Buf_Slot_ID;
    begin
       if not App_Conns (CID).Bound or else App_Conns (CID).Tx_Len = 0 then
          return;
       end if;
 
-      declare
-         Chunk_Len : constant Natural :=
-           (if App_Conns (CID).Tx_Len <= NCNet.Max_TCP_MSS
-            then App_Conns (CID).Tx_Len
-            else NCNet.Max_TCP_MSS);
-         NC_Pay    : NC.Byte_Array (1 .. Chunk_Len);
-         Out_Frame : NCNet.Frame_Buffer;
-         Out_Len   : NCNet.Frame_Length;
-         Has_Frame : Boolean;
-         St        : NC.Status_Code;
-      begin
-         for I in 1 .. Chunk_Len loop
-            NC_Pay (I) := App_Conns (CID).Tx_Buf (I);
-         end loop;
-         NCTCP.Send
-           (Eng       => Net_Ctx.TCP,
-            Cfg       => Net_Ctx.Config,
-            Conn      => CID,
-            Payload   => NC_Pay,
-            Now_Ms    => Now_Ms,
-            Out_Frame => Out_Frame,
-            Out_Len   => Out_Len,
-            Has_Frame => Has_Frame,
-            Status    => St);
-         if St = NC.Status_OK and then Has_Frame and then Out_Len > 0 then
+      --  Batch-flush up to 8 MSS segments per call so pipelined responses
+      --  drain in a single pass instead of stalling at 1460 bytes.
+      for Seg in 1 .. 8 loop
+         pragma Unreferenced (Seg);
+         S := App_Conns (CID).Buf_Slot;
+         exit when S = No_App_Buf or else App_Conns (CID).Tx_Len = 0;
+
+         declare
+            Chunk_Len : constant Natural :=
+              (if App_Conns (CID).Tx_Len <= NCNet.Max_TCP_MSS
+               then App_Conns (CID).Tx_Len
+               else NCNet.Max_TCP_MSS);
+            NC_Pay    : NC.Byte_Array (1 .. Chunk_Len);
+            Out_Frame : NCNet.Frame_Buffer;
+            Out_Len   : NCNet.Frame_Length;
+            Has_Frame : Boolean;
+            St        : NC.Status_Code;
+         begin
+            for I in 1 .. Chunk_Len loop
+               NC_Pay (I) := App_Buf_Pool (S).Tx_Buf (I);
+            end loop;
+            NCTCP.Send
+              (Eng       => Net_Ctx.TCP,
+               Cfg       => Net_Ctx.Config,
+               Conn      => CID,
+               Payload   => NC_Pay,
+               Now_Ms    => Now_Ms,
+               Out_Frame => Out_Frame,
+               Out_Len   => Out_Len,
+               Has_Frame => Has_Frame,
+               Status    => St);
+            exit when St /= NC.Status_OK or else not Has_Frame or else Out_Len = 0;
             Send_NC_Frame_On_NIC (Out_Frame, Out_Len);
             Shift_Tx_Buffer (CID, Chunk_Len);
-         end if;
-      end;
+         end;
+      end loop;
    end Flush_Conn_TX;
 
    ---------------------------------------------------------------------------
@@ -480,27 +749,81 @@ package body NakedKV_Bare_Net is
       Frames_Done : Natural := 0;
    begin
       while App_Conns (CID).Rx_Len > 0
+        and then App_Conns (CID).Buf_Slot /= No_App_Buf
         and then Frames_Done < Max_Frames_Per_Poll
         and then App_Conns (CID).Tx_Len + Max_Wire_Resp <= Max_App_Tx_Pending
       loop
          declare
+            S        : constant App_Buf_Index := App_Conns (CID).Buf_Slot;
             P_Stat   : Parse_Status;
             Consumed : Natural;
             Cmd      : Parsed_Command;
             Resp     : Encoded_Response;
          begin
             Parse_Next_Frame
-              (App_Conns (CID).Rx_Buf (1 .. App_Conns (CID).Rx_Len),
+              (App_Buf_Pool (S).Rx_Buf (1 .. App_Conns (CID).Rx_Len),
                P_Stat, Consumed, Cmd);
             exit when P_Stat = Parse_Incomplete;
 
             if P_Stat /= Parse_OK then
                Encode_Error ("ERR Protocol error in RESP frame", Resp);
-               App_Conns (CID).Rx_Buf := (others => 0);
-               App_Conns (CID).Rx_Len := 0;
+               Shift_Rx_Buffer (CID, App_Conns (CID).Rx_Len);
             else
-               Execute_Routed_On_Owner_Core
-                 (Inst, App_Conns (CID).Session, Cmd, Now_Ticks, Consumed, Resp);
+               declare
+                  SS     : App_Sess_Slot_ID;
+                  Has_SS : Boolean;
+               begin
+                  if App_Conns (CID).Sess_Slot /= No_App_Sess then
+                     SS := App_Conns (CID).Sess_Slot;
+                     Execute_Routed_On_Owner_Core
+                       (Inst, App_Sess_Pool (SS).Session, Cmd, Now_Ticks, Consumed, Resp);
+                     --  Sync compact auth state and release pool slot once MULTI ends
+                     App_Conns (CID).Auth_Ok       := App_Sess_Pool (SS).Session.Authenticated;
+                     App_Conns (CID).Auth_Tenant   := App_Sess_Pool (SS).Session.Tenant;
+                     App_Conns (CID).Auth_Epoch    := App_Sess_Pool (SS).Session.Epoch;
+                     App_Conns (CID).Auth_Cred_Gen := App_Sess_Pool (SS).Session.Cred_Gen;
+                     App_Conns (CID).Auth_Role     := App_Sess_Pool (SS).Session.Role;
+                     App_Conns (CID).Auth_Expires  := App_Sess_Pool (SS).Session.Expires_At;
+                     App_Conns (CID).Auth_Proto    := App_Sess_Pool (SS).Session.Proto;
+                     if not App_Sess_Pool (SS).Session.In_Multi then
+                        Free_App_Sess (CID);
+                     end if;
+                  else
+                     --  Decoupled fast path: hydrate scratch Session_Context from
+                     --  the compact ~24 B auth state on App_Conns (CID).
+                     Scratch_Session.Authenticated := App_Conns (CID).Auth_Ok;
+                     Scratch_Session.Tenant        := App_Conns (CID).Auth_Tenant;
+                     Scratch_Session.Epoch         := App_Conns (CID).Auth_Epoch;
+                     Scratch_Session.Cred_Gen      := App_Conns (CID).Auth_Cred_Gen;
+                     Scratch_Session.Role          := App_Conns (CID).Auth_Role;
+                     Scratch_Session.Expires_At    := App_Conns (CID).Auth_Expires;
+                     Scratch_Session.Proto         := App_Conns (CID).Auth_Proto;
+                     Scratch_Session.Conn_ID       := Natural (CID);
+                     Scratch_Session.In_Multi      := False;
+                     Scratch_Session.Txn_Count     := 0;
+
+                     Execute_Routed_On_Owner_Core
+                       (Inst, Scratch_Session, Cmd, Now_Ticks, Consumed, Resp);
+
+                     App_Conns (CID).Auth_Ok       := Scratch_Session.Authenticated;
+                     App_Conns (CID).Auth_Tenant   := Scratch_Session.Tenant;
+                     App_Conns (CID).Auth_Epoch    := Scratch_Session.Epoch;
+                     App_Conns (CID).Auth_Cred_Gen := Scratch_Session.Cred_Gen;
+                     App_Conns (CID).Auth_Role     := Scratch_Session.Role;
+                     App_Conns (CID).Auth_Expires  := Scratch_Session.Expires_At;
+                     App_Conns (CID).Auth_Proto    := Scratch_Session.Proto;
+
+                     if Scratch_Session.In_Multi then
+                        Ensure_App_Sess (CID, Has_SS);
+                        if Has_SS then
+                           SS := App_Conns (CID).Sess_Slot;
+                           App_Sess_Pool (SS).Session := Scratch_Session;
+                        else
+                           Encode_Error ("ERR session pool exhausted", Resp);
+                        end if;
+                     end if;
+                  end if;
+               end;
                Zeroize_Command (Cmd);
                Shift_Rx_Buffer (CID, Consumed);
             end if;
@@ -518,18 +841,19 @@ package body NakedKV_Bare_Net is
    is
    begin
       while App_Conns (CID).Rx_Len >= 2
+        and then App_Conns (CID).Buf_Slot /= No_App_Buf
         and then App_Conns (CID).Tx_Len + Max_Wire_Resp <= Max_App_Tx_Pending
       loop
          declare
+            S     : constant App_Buf_Index := App_Conns (CID).Buf_Slot;
             F_Len : constant Natural :=
-              Natural (App_Conns (CID).Rx_Buf (1)) * 256 +
-              Natural (App_Conns (CID).Rx_Buf (2));
+              Natural (App_Buf_Pool (S).Rx_Buf (1)) * 256 +
+              Natural (App_Buf_Pool (S).Rx_Buf (2));
             Resp  : Encoded_Response;
          begin
             if F_Len not in 73 .. 584 then
                Encode_Error ("ERR Invalid signed management frame length", Resp);
-               App_Conns (CID).Rx_Buf := (others => 0);
-               App_Conns (CID).Rx_Len := 0;
+               Shift_Rx_Buffer (CID, App_Conns (CID).Rx_Len);
                Queue_Tx_Bytes (CID, Resp.Bytes (1 .. Resp.Len));
                exit;
             end if;
@@ -539,7 +863,7 @@ package body NakedKV_Bare_Net is
             Execute_Signed_Management_Frame
               (Inst         => Inst,
                Mgmt         => Mgmt,
-               Signed_Frame => App_Conns (CID).Rx_Buf (3 .. 2 + F_Len),
+               Signed_Frame => App_Buf_Pool (S).Rx_Buf (3 .. 2 + F_Len),
                Resp         => Resp);
 
             Shift_Rx_Buffer (CID, 2 + F_Len);
@@ -558,91 +882,108 @@ package body NakedKV_Bare_Net is
    begin
       Abort_Close := False;
 
-      if not App_Conns (CID).AEAD_Chan.Established then
-         if App_Conns (CID).Rx_Len < 32 then
+      declare
+         Has_SS : Boolean;
+         SS     : App_Sess_Slot_ID;
+      begin
+         Ensure_App_Sess (CID, Has_SS);
+         if not Has_SS then
+            Abort_Close := True;
             return;
          end if;
+         SS := App_Conns (CID).Sess_Slot;
 
-         declare
-            Cli_PK       : constant Bytes_32_Array := App_Conns (CID).Rx_Buf (1 .. 32);
-            Eph_Entropy  : Bytes_32_Array;
-            Server_Hello : Bytes_96_Array;
-         begin
-            Generate_Ephemeral_Entropy (Eph_Entropy);
-            Server_Accept_Encrypted_Handshake
-              (Client_Eph_PK     => Cli_PK,
-               Ephemeral_Entropy => Eph_Entropy,
-               Server_Ident_Seed => Our_Ident_Seed,
-               Server_Hello_Out  => Server_Hello,
-               Channel_Out       => App_Conns (CID).AEAD_Chan);
-            Zeroize_Bytes_32 (Eph_Entropy);
-            Shift_Rx_Buffer (CID, 32);
-            Queue_Tx_Bytes (CID, Server_Hello);
-         end;
-      end if;
-
-      while App_Conns (CID).Rx_Len > 0
-        and then Frames_Done < Max_Frames_Per_Poll
-        and then App_Conns (CID).Tx_Len + Max_AEAD_Wire_Len <= Max_App_Tx_Pending
-      loop
-         declare
-            Complete    : Boolean;
-            Auth_Failed : Boolean;
-            Consumed    : Natural;
-            Plain_Buf   : Byte_Array (1 .. Max_AEAD_Plain_Len) := (others => 0);
-            Plain_Len   : Natural;
-            P_Stat      : Parse_Status;
-            P_Cons      : Natural;
-            Cmd         : Parsed_Command;
-            Resp        : Encoded_Response;
-            Sealed_Buf  : Byte_Array (1 .. Max_AEAD_Wire_Len) := (others => 0);
-            Sealed_Len  : Natural;
-            Seal_OK     : Boolean;
-         begin
-            AEAD_Open_Next_Record
-              (Channel     => App_Conns (CID).AEAD_Chan,
-               Wire_In     => App_Conns (CID).Rx_Buf (1 .. App_Conns (CID).Rx_Len),
-               Complete    => Complete,
-               Auth_Failed => Auth_Failed,
-               Consumed    => Consumed,
-               Plain_Out   => Plain_Buf,
-               Plain_Len   => Plain_Len);
-
-            if Auth_Failed then
-               Plain_Buf               := (others => 0);
-               App_Conns (CID).Aborted := True;
-               Abort_Close             := True;
+         if not App_Sess_Pool (SS).AEAD_Chan.Established then
+            if App_Conns (CID).Rx_Len < 32
+              or else App_Conns (CID).Buf_Slot = No_App_Buf
+            then
                return;
             end if;
 
-            exit when not Complete;
+            declare
+               S            : constant App_Buf_Index  := App_Conns (CID).Buf_Slot;
+               Cli_PK       : constant Bytes_32_Array := App_Buf_Pool (S).Rx_Buf (1 .. 32);
+               Eph_Entropy  : Bytes_32_Array;
+               Server_Hello : Bytes_96_Array;
+            begin
+               Generate_Ephemeral_Entropy (Eph_Entropy);
+               Server_Accept_Encrypted_Handshake
+                 (Client_Eph_PK     => Cli_PK,
+                  Ephemeral_Entropy => Eph_Entropy,
+                  Server_Ident_Seed => Our_Ident_Seed,
+                  Server_Hello_Out  => Server_Hello,
+                  Channel_Out       => App_Sess_Pool (SS).AEAD_Chan);
+               Zeroize_Bytes_32 (Eph_Entropy);
+               Shift_Rx_Buffer (CID, 32);
+               Queue_Tx_Bytes (CID, Server_Hello);
+            end;
+         end if;
 
-            Shift_Rx_Buffer (CID, Consumed);
+         while App_Conns (CID).Rx_Len > 0
+           and then App_Conns (CID).Buf_Slot /= No_App_Buf
+           and then Frames_Done < Max_Frames_Per_Poll
+           and then App_Conns (CID).Tx_Len + Max_AEAD_Wire_Len <= Max_App_Tx_Pending
+         loop
+            declare
+               S           : constant App_Buf_Index := App_Conns (CID).Buf_Slot;
+               Complete    : Boolean;
+               Auth_Failed : Boolean;
+               Consumed    : Natural;
+               Plain_Buf   : Byte_Array (1 .. Max_AEAD_Plain_Len) := (others => 0);
+               Plain_Len   : Natural;
+               P_Stat      : Parse_Status;
+               P_Cons      : Natural;
+               Cmd         : Parsed_Command;
+               Resp        : Encoded_Response;
+               Sealed_Buf  : Byte_Array (1 .. Max_AEAD_Wire_Len) := (others => 0);
+               Sealed_Len  : Natural;
+               Seal_OK     : Boolean;
+            begin
+               AEAD_Open_Next_Record
+                 (Channel     => App_Sess_Pool (SS).AEAD_Chan,
+                  Wire_In     => App_Buf_Pool (S).Rx_Buf (1 .. App_Conns (CID).Rx_Len),
+                  Complete    => Complete,
+                  Auth_Failed => Auth_Failed,
+                  Consumed    => Consumed,
+                  Plain_Out   => Plain_Buf,
+                  Plain_Len   => Plain_Len);
 
-            Parse_Next_Frame (Plain_Buf (1 .. Plain_Len), P_Stat, P_Cons, Cmd);
-            Plain_Buf := (others => 0);
+               if Auth_Failed then
+                  Plain_Buf               := (others => 0);
+                  App_Conns (CID).Aborted := True;
+                  Abort_Close             := True;
+                  return;
+               end if;
 
-            if P_Stat /= Parse_OK then
-               Encode_Error ("ERR Encrypted RESP syntax error", Resp);
-            else
-               Execute_Routed_On_Owner_Core
-                 (Inst, App_Conns (CID).Session, Cmd, Now_Ticks, Plain_Len, Resp);
-               Zeroize_Command (Cmd);
-            end if;
+               exit when not Complete;
 
-            AEAD_Seal_Record
-              (Channel   => App_Conns (CID).AEAD_Chan,
-               Plain     => Resp.Bytes (1 .. Resp.Len),
-               Wire_Out  => Sealed_Buf,
-               Wire_Len  => Sealed_Len,
-               Status_OK => Seal_OK);
+               Shift_Rx_Buffer (CID, Consumed);
 
-            Frames_Done := Frames_Done + 1;
-            if Seal_OK then
-               Queue_Tx_Bytes (CID, Sealed_Buf (1 .. Sealed_Len));
-            end if;
-         end;
-      end loop;
+               Parse_Next_Frame (Plain_Buf (1 .. Plain_Len), P_Stat, P_Cons, Cmd);
+               Plain_Buf := (others => 0);
+
+               if P_Stat /= Parse_OK then
+                  Encode_Error ("ERR Encrypted RESP syntax error", Resp);
+               else
+                  Execute_Routed_On_Owner_Core
+                    (Inst, App_Sess_Pool (SS).Session, Cmd, Now_Ticks, Plain_Len, Resp);
+                  Zeroize_Command (Cmd);
+               end if;
+
+               AEAD_Seal_Record
+                 (Channel   => App_Sess_Pool (SS).AEAD_Chan,
+                  Plain     => Resp.Bytes (1 .. Resp.Len),
+                  Wire_Out  => Sealed_Buf,
+                  Wire_Len  => Sealed_Len,
+                  Status_OK => Seal_OK);
+
+               Frames_Done := Frames_Done + 1;
+               if Seal_OK then
+                  Queue_Tx_Bytes (CID, Sealed_Buf (1 .. Sealed_Len));
+               end if;
+            end;
+         end loop;
+      end;
    end Process_AEAD_Encrypted_Stream;
 
    procedure Service_Connection_Data
@@ -681,10 +1022,19 @@ package body NakedKV_Bare_Net is
                EOF_Reached => EOF_Seen,
                Status      => St);
             if St = NC.Status_OK and then Bytes_Read > 0 then
-               for I in 1 .. Bytes_Read loop
-                  App_Conns (CID).Rx_Buf (App_Conns (CID).Rx_Len + I) := Pull_Buf (I);
-               end loop;
-               App_Conns (CID).Rx_Len := App_Conns (CID).Rx_Len + Bytes_Read;
+               declare
+                  Has_Buf : Boolean;
+                  S       : App_Buf_Slot_ID;
+               begin
+                  Ensure_App_Buf (CID, Has_Buf);
+                  if Has_Buf then
+                     S := App_Conns (CID).Buf_Slot;
+                     for I in 1 .. Bytes_Read loop
+                        App_Buf_Pool (S).Rx_Buf (App_Conns (CID).Rx_Len + I) := Pull_Buf (I);
+                     end loop;
+                     App_Conns (CID).Rx_Len := App_Conns (CID).Rx_Len + Bytes_Read;
+                  end if;
+               end;
             end if;
          end;
       else
@@ -756,6 +1106,13 @@ package body NakedKV_Bare_Net is
       NIC_Poll_Receive_Frame (Raw_Rx, Rx_Len, Got_Frame);
 
       if Got_Frame and then Rx_Len > 0 and then Rx_Len <= NCNet.Max_Frame_Bytes then
+         declare
+            RSS_Q : RSS_Queue_ID;
+         begin
+            Steer_Frame (Global_RSS, Raw_Rx (1 .. Rx_Len), Rx_Len, RSS_Q);
+            pragma Unreferenced (RSS_Q);
+         end;
+
          Did_Work := True;
          for I in 1 .. Rx_Len loop
             NC_Rx (I) := Raw_Rx (I);
@@ -779,23 +1136,95 @@ package body NakedKV_Bare_Net is
            and then Ev.TCP_Conn /= NCTCP.No_Connection
          then
             Service_Connection_Data (Inst, Mgmt, Ev.TCP_Conn, Now_Ticks);
+            if App_Conns (Ev.TCP_Conn).Bound
+              and then (App_Conns (Ev.TCP_Conn).Rx_Len > 0
+                        or else App_Conns (Ev.TCP_Conn).Tx_Len > 0)
+            then
+               Track_Pending_CID (Ev.TCP_Conn);
+            end if;
          end if;
       end if;
 
-      --  Drain any multi-command pipelined RX/TX queues across active connections
-      for CID in NCTCP.Connection_ID loop
-         Sync_Conn_Lifecycle (Inst, CID);
-         if App_Conns (CID).Bound then
-            if App_Conns (CID).Tx_Len > 0 then
-               Flush_Conn_TX (CID, Now_Ms);
-            end if;
-            if App_Conns (CID).Rx_Len > 0 and then App_Conns (CID).Tx_Len = 0 then
-               Did_Work := True;
-               Service_Connection_Data (Inst, Mgmt, CID, Now_Ticks);
-            end if;
-         end if;
-      end loop;
+      --  O(active) drain of only connections with pending pipelined RX/TX
+      if Pending_Count > 0 and then Did_Work then
+         declare
+            Idx : Natural := 1;
+            CID : NCTCP.Connection_ID;
+         begin
+            while Idx <= Pending_Count loop
+               if Pending_CIDs (Idx) = NCTCP.No_Connection then
+                  Pending_CIDs (Idx) := Pending_CIDs (Pending_Count);
+                  Pending_CIDs (Pending_Count) := NCTCP.No_Connection;
+                  Pending_Count := Pending_Count - 1;
+               else
+                  CID := Pending_CIDs (Idx);
+                  Sync_Conn_Lifecycle (Inst, CID);
+                  if App_Conns (CID).Bound then
+                     if App_Conns (CID).Tx_Len > 0 then
+                        Flush_Conn_TX (CID, Now_Ms);
+                     end if;
+                     if App_Conns (CID).Rx_Len > 0 and then App_Conns (CID).Tx_Len = 0 then
+                        Did_Work := True;
+                        Service_Connection_Data (Inst, Mgmt, CID, Now_Ticks);
+                     end if;
+                  end if;
+                  if not App_Conns (CID).Bound
+                    or else (App_Conns (CID).Rx_Len = 0 and then App_Conns (CID).Tx_Len = 0)
+                  then
+                     Pending_CIDs (Idx) := Pending_CIDs (Pending_Count);
+                     Pending_CIDs (Pending_Count) := NCTCP.No_Connection;
+                     Pending_Count := Pending_Count - 1;
+                  else
+                     Idx := Idx + 1;
+                  end if;
+               end if;
+            end loop;
+         end;
+      end if;
    end Poll_And_Process_Packet;
+
+   procedure Init_RSS_Steering
+     (Detected_Queues : Positive;
+      Online_Cores    : Positive;
+      HW_MultiQueue   : Boolean)
+   is
+   begin
+      Init_RSS (Global_RSS, Detected_Queues, Online_Cores, HW_MultiQueue);
+   end Init_RSS_Steering;
+
+   function RSS_Active_Queues return Positive is
+   begin
+      return Positive (Global_RSS.Active_Queues);
+   end RSS_Active_Queues;
+
+   function RSS_HW_MultiQueue return Boolean is
+   begin
+      return Global_RSS.HW_MultiQueue;
+   end RSS_HW_MultiQueue;
+
+   function RSS_Queue_Owner_Core (Q : Natural) return Natural is
+   begin
+      if Q in RSS_Queue_ID then
+         return Global_RSS.Queues (Q).Owner_Core;
+      end if;
+      return 0;
+   end RSS_Queue_Owner_Core;
+
+   function RSS_Queue_Packets (Q : Natural) return Unsigned_64 is
+   begin
+      if Q in RSS_Queue_ID then
+         return Global_RSS.Queues (Q).Packets_Steered;
+      end if;
+      return 0;
+   end RSS_Queue_Packets;
+
+   function RSS_Queue_TCP_Packets (Q : Natural) return Unsigned_64 is
+   begin
+      if Q in RSS_Queue_ID then
+         return Global_RSS.Queues (Q).TCP_Packets;
+      end if;
+      return 0;
+   end RSS_Queue_TCP_Packets;
 
    procedure Sweep_Network_Timers
      (Inst      : in out NakedKV_Instance;
@@ -816,9 +1245,73 @@ package body NakedKV_Bare_Net is
          Send_NC_Frame_On_NIC (Out_Frame, Out_Len);
       end if;
 
-      for CID in NCTCP.Connection_ID loop
-         Sync_Conn_Lifecycle (Inst, CID);
+      --  O(active): sync all tracked/pending connections immediately (reverse
+      --  iteration keeps swap-remove inside Release_App_Conn safe).
+      declare
+         I : Natural := Pending_Count;
+      begin
+         while I >= 1 loop
+            if I <= Pending_Count then
+               declare
+                  CID : constant NCTCP.Optional_Conn := Pending_CIDs (I);
+               begin
+                  if CID /= NCTCP.No_Connection then
+                     Sync_Conn_Lifecycle (Inst, CID);
+                  end if;
+               end;
+            end if;
+            I := I - 1;
+         end loop;
+      end;
+
+      --  Amortized background sweep (1,024 slots / 50 ms = ~0.01 ms) so idle
+      --  sockets outside Pending_CIDs are still reclaimed with no latency spike.
+      for Step in 1 .. 1_024 loop
+         pragma Unreferenced (Step);
+         if App_Conns (Sweep_Cursor).Bound then
+            Sync_Conn_Lifecycle (Inst, Sweep_Cursor);
+         end if;
+         if Sweep_Cursor = NCTCP.Connection_ID'Last then
+            Sweep_Cursor := 1;
+         else
+            Sweep_Cursor := Sweep_Cursor + 1;
+         end if;
       end loop;
    end Sweep_Network_Timers;
+
+   function Active_TCP_Count return Natural is (Net_Ctx.TCP.Active_Count);
+   function Half_Open_TCP_Count return Natural is (Net_Ctx.TCP.Half_Open_Count);
+   function Max_TCP_Count return Natural is (Effective_Max_Conns);
+
+   procedure Set_Effective_Max_Conns (Limit : Positive) is
+   begin
+      if Limit <= NCTCP.Max_TCP_Connections then
+         Effective_Max_Conns := Limit;
+      else
+         Effective_Max_Conns := NCTCP.Max_TCP_Connections;
+      end if;
+   end Set_Effective_Max_Conns;
+
+   function App_Buf_In_Use return Natural is
+      Cnt : Natural := 0;
+   begin
+      for S in App_Buf_Index loop
+         if App_Buf_Used (S) then
+            Cnt := Cnt + 1;
+         end if;
+      end loop;
+      return Cnt;
+   end App_Buf_In_Use;
+
+   function App_Sess_In_Use return Natural is
+      Cnt : Natural := 0;
+   begin
+      for S in App_Sess_Index loop
+         if App_Sess_Used (S) then
+            Cnt := Cnt + 1;
+         end if;
+      end loop;
+      return Cnt;
+   end App_Sess_In_Use;
 
 end NakedKV_Bare_Net;

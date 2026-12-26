@@ -46,4 +46,22 @@ package NakedKV_Bare_Net is
      (Inst      : in out NakedKV_Instance;
       Now_Ticks : Tick_Type);
 
+   procedure Init_RSS_Steering
+     (Detected_Queues : Positive;
+      Online_Cores    : Positive;
+      HW_MultiQueue   : Boolean);
+
+   function RSS_Active_Queues return Positive;
+   function RSS_HW_MultiQueue return Boolean;
+   function RSS_Queue_Owner_Core (Q : Natural) return Natural;
+   function RSS_Queue_Packets (Q : Natural) return Unsigned_64;
+   function RSS_Queue_TCP_Packets (Q : Natural) return Unsigned_64;
+
+   function Active_TCP_Count return Natural;
+   function Half_Open_TCP_Count return Natural;
+   function Max_TCP_Count return Natural;
+   procedure Set_Effective_Max_Conns (Limit : Positive);
+   function App_Buf_In_Use return Natural;
+   function App_Sess_In_Use return Natural;
+
 end NakedKV_Bare_Net;

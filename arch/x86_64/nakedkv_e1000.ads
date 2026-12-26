@@ -14,7 +14,8 @@ package NakedKV_E1000 is
    procedure Init_Intel_E1000
      (MMIO_Base : Unsigned_64;
       MAC_Out   : out MAC_Address;
-      Success   : out Boolean);
+      Success   : out Boolean;
+      Is_I219   : Boolean := False);
 
    procedure E1000_Poll_Receive_Frame
      (Frame_Out : out Byte_Array;
@@ -25,5 +26,7 @@ package NakedKV_E1000 is
      (Frame_In  : Byte_Array;
       Frame_Len : Positive;
       Sent_OK   : out Boolean);
+
+   procedure E1000_Dump_Status_If_Changed;
 
 end NakedKV_E1000;

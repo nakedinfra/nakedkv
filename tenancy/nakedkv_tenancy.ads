@@ -34,7 +34,7 @@ package NakedKV_Tenancy is
      (Policy_No_Eviction,
       Policy_Tenant_Local_Evict);
 
-   Max_Conns_Per_Tenant : constant := 64;
+   Max_Conns_Per_Tenant : constant := 1_048_576;
    Max_Rate_Burst       : constant := 1_000_000;
    Max_Net_Byte_Burst   : constant := 16_777_216; --  16 MiB burst cap
 
