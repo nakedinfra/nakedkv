@@ -116,7 +116,7 @@ class BareMetalApplianceNode:
             "-machine", "pc",
             "-cpu", "qemu64,+rdrand",
             "-smp", "4",
-            "-m", "256M",
+            "-m", "768M",
             *fw_args,
             "-cdrom", self.iso_path,
             "-boot", "d",
