@@ -31,6 +31,10 @@ package body NakedKV_Dynamic_Runtime is
    pragma Import (Ada, Dyn_KV);
 
    Ready_Flag     : Boolean := False;
+   --  Disabled until Dyn_KV natively integrates placement (-MOVED), migration
+   --  (-TRYAGAIN / EXPORTKEY), and billing (METRICS). Keeps all SET/GET/DEL
+   --  traffic on the SPARK-verified Execute_Command path.
+   Fast_Path_Enabled : Boolean := False;
    Tenant_Handles : array (Tenant_ID) of Slab_Handle := (others => Null_Handle);
 
    procedure Init_Dynamic_Runtime (Success : out Boolean) is
@@ -103,7 +107,11 @@ package body NakedKV_Dynamic_Runtime is
       Allowed : Boolean := False;
    begin
       Handled := False;
-      if not Ready_Flag or else Sess.In_Multi or else not (Is_Set or else Is_Get or else Is_Del) then
+      if not Fast_Path_Enabled
+        or else not Ready_Flag
+        or else Sess.In_Multi
+        or else not (Is_Set or else Is_Get or else Is_Del)
+      then
          return;
       end if;
 
