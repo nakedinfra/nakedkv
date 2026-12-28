@@ -178,6 +178,8 @@ package body NakedKV_Dynamic_Runtime is
                   if Created and then Is_Valid_Tenant (Dyn_Tenants, H) then
                      Charge_KV_Slot (Dyn_Tenants, H, Allowed);
                   end if;
+                  Append_Primary_Log
+                    (Inst.Repl, T, ROp_Set, K, V, No_Expiration);
                   Encode_Simple_String ("OK", Resp);
                end if;
                Handled := True;
@@ -204,6 +206,8 @@ package body NakedKV_Dynamic_Runtime is
                   if Is_Valid_Tenant (Dyn_Tenants, H) then
                      Release_KV_Slot (Dyn_Tenants, H);
                   end if;
+                  Append_Primary_Log
+                    (Inst.Repl, T, ROp_Del, K, Empty_Value, No_Expiration);
                   Encode_Integer (1, Resp);
                   Handled := True;
                end if;
