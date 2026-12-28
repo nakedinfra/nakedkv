@@ -6,6 +6,7 @@ with NakedKV_HW_Ext;          use NakedKV_HW_Ext;
 with NakedKV_Chunk_Slab;      use NakedKV_Chunk_Slab;
 with NakedKV_Dynamic_Tenants; use NakedKV_Dynamic_Tenants;
 with NakedKV_Dynamic_KV;      use NakedKV_Dynamic_KV;
+with NakedKV_Replication;     use NakedKV_Replication;
 
 package body NakedKV_Dynamic_Runtime is
 
@@ -132,6 +133,15 @@ package body NakedKV_Dynamic_Runtime is
             when others =>
                Encode_Error ("ERR Authorization failed", Resp);
          end case;
+         Handled := True;
+         return;
+      end if;
+
+      --  Enforce replication role & fencing token before fast-path writes.
+      if Is_Write and then not Can_Accept_Client_Write (Inst.Repl) then
+         Encode_Error
+           ("READONLY You can't write against a read only replica or fenced primary",
+            Resp);
          Handled := True;
          return;
       end if;
