@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="NakedKV logo" width="128" height="128" />
+</p>
+
 # NakedKV
 
 [![NakedKV 12-Gate Formal & Multi-Arch Bare-Metal CI](https://github.com/naughtcrash/nakedkv/actions/workflows/ci.yml/badge.svg)](https://github.com/naughtcrash/nakedkv/actions/workflows/ci.yml)
